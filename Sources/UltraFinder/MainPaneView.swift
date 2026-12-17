@@ -1,0 +1,456 @@
+import SwiftUI
+import AppKit
+
+extension AppState {
+    func selectOnly(_ item: FileItem) {
+        selection = [item.id]
+        lastSelectedID = item.id
+    }
+}
+
+struct MainPaneView: View {
+    @EnvironmentObject private var state: AppState
+    let paneWidth: CGFloat
+    var paneHeight: CGFloat = 640
+    private let inspectorWidth: CGFloat = Theme.inspectorWidth
+
+    private var inspectorVisible: Bool { state.showInspector }
+    private var contentWidth: CGFloat { max(160, paneWidth - (inspectorVisible ? inspectorWidth : 0)) }
+
+    var body: some View {
+        ZStack(alignment: .topLeading) {
+            MainGlassBackground()
+                .frame(width: paneWidth, height: paneHeight)
+
+            // Content region (below the fixed header, above the status bar —
+            // the status bar takes layout space instead of overlaying rows)
+            content
+                .frame(width: contentWidth, height: max(80, paneHeight - Theme.headerHeight - (state.showStatusBar ? Theme.statusBarHeight : 0)), alignment: .topLeading)
+                .padding(.top, Theme.headerHeight)
+                .clipped()
+
+            // Inspector panel
+            if inspectorVisible {
+                InspectorView()
+                    .frame(width: inspectorWidth, height: max(200, paneHeight - Theme.headerHeight - (state.showStatusBar ? Theme.statusBarHeight : 0)))
+                    .offset(x: paneWidth - inspectorWidth, y: Theme.headerHeight)
+                    .transition(.move(edge: .trailing).combined(with: .opacity))
+                    .zIndex(5)
+            }
+
+            // Header
+            header
+                .frame(width: paneWidth, height: Theme.headerHeight, alignment: .topLeading)
+                .zIndex(10)
+
+            // Status bar
+            if state.showStatusBar {
+                BottomStatusBar(paneWidth: contentWidth)
+                    .offset(y: paneHeight - Theme.statusBarHeight)
+                    .zIndex(8)
+            }
+
+            // Toast
+            if let toast = state.toast {
+                ToastView(toast: toast)
+                    .frame(width: contentWidth)
+                    .offset(y: paneHeight - Theme.headerHeight)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                    .zIndex(20)
+            }
+        }
+        .frame(width: paneWidth, height: paneHeight, alignment: .topLeading)
+        .clipped()
+        .animation(.spring(response: 0.34, dampingFraction: 0.86), value: state.showInspector)
+    }
+
+    // MARK: Content switch
+
+    @ViewBuilder
+    private var content: some View {
+        let available = contentWidth
+        let bodyHeight = max(80, paneHeight - Theme.headerHeight - (state.showStatusBar ? Theme.statusBarHeight : 0))
+        if state.currentLocation.isVirtual {
+            VirtualLocationView(location: state.currentLocation, width: available, height: bodyHeight)
+        } else if state.isLoading {
+            LoadingView(title: state.displayTitle)
+                .frame(width: available, height: bodyHeight)
+        } else if let error = state.loadError {
+            LoadErrorView(message: error, location: state.currentLocation) {
+                state.refresh()
+            }
+            .frame(width: available, height: bodyHeight)
+        } else if state.filteredItems.isEmpty && !state.isDeepSearching {
+            EmptyFolderView(query: state.searchText, isSearch: state.isSearchActive && !state.searchText.isEmpty) {
+                state.beginNewFolder()
+            }
+            .frame(width: available, height: bodyHeight)
+        } else {
+            switch state.viewMode {
+            case .grid:
+                GridModeView(paneWidth: available)
+            case .list:
+                ListModeView(paneWidth: available)
+            case .columns:
+                ColumnsModeView(paneWidth: available)
+            case .gallery:
+                GalleryModeView(paneWidth: available)
+            }
+        }
+    }
+
+    // MARK: Header
+
+    private var header: some View {
+        ZStack(alignment: .topLeading) {
+            WindowDragView(enabled: true)
+                .frame(width: paneWidth, height: Theme.headerHeight)
+
+            NavigationPill()
+                .frame(width: Theme.navPillRect.width, height: Theme.navPillRect.height)
+                .offset(x: Theme.navPillRect.minX, y: Theme.navPillRect.minY)
+
+            if state.isSearchActive {
+                SearchFieldView(availableWidth: max(180, paneWidth - Theme.titleX - 84))
+                    .offset(x: Theme.titleX, y: 16)
+            } else {
+                Text(state.displayTitle)
+                    .font(Theme.font(18, .semibold))
+                    .kerning(0.45)
+                    .foregroundColor(Theme.titleText)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .frame(width: max(120, paneWidth - Theme.titleX - 84), height: Theme.navPillRect.height, alignment: .leading)
+                    .offset(x: Theme.titleX, y: Theme.navPillRect.minY)
+            }
+
+            HStack(spacing: 4) {
+                HeaderIconButton(symbol: "magnifyingglass", help: "Search (⌘F)") {
+                    state.beginSearch()
+                }
+                MoreMenuButton()
+            }
+            .frame(width: 60, height: 28, alignment: .trailing)
+            .offset(x: paneWidth - 76, y: Theme.headerIconY)
+        }
+        .frame(width: paneWidth, height: Theme.headerHeight, alignment: .topLeading)
+    }
+}
+
+// MARK: - Navigation pill
+
+struct NavigationPill: View {
+    @EnvironmentObject private var state: AppState
+
+    var body: some View {
+        HStack(spacing: 0) {
+            navigationButton("chevron.left", help: "Back (⌘[)", enabled: state.canGoBack) {
+                state.goBack()
+            }
+            Rectangle().fill(.white.opacity(0.10)).frame(width: 1, height: 16)
+            navigationButton("chevron.right", help: "Forward (⌘])", enabled: state.canGoForward) {
+                state.goForward()
+            }
+        }
+        .frame(width: Theme.navPillRect.width, height: Theme.navPillRect.height)
+        .background {
+            Capsule()
+                .fill(LinearGradient(colors: [.black.opacity(0.45), .black.opacity(0.12)],
+                                     startPoint: .leading, endPoint: .trailing))
+                .overlay {
+                    Capsule().strokeBorder(
+                        LinearGradient(colors: [.white.opacity(0.18), .white.opacity(0.04), .white.opacity(0.19)],
+                                       startPoint: .topLeading, endPoint: .bottomTrailing),
+                        lineWidth: 1
+                    )
+                }
+        }
+    }
+
+    private func navigationButton(_ symbol: String, help: String, enabled: Bool,
+                                  action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.system(size: 14, weight: .medium))
+                .foregroundColor(.white.opacity(enabled ? 0.95 : 0.35))
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!enabled)
+        .help(help)
+    }
+}
+
+// MARK: - Header controls
+
+struct HeaderIconButton: View {
+    let symbol: String
+    var help: String = ""
+    let action: () -> Void
+    @State private var hover = false
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.system(size: 13, weight: .medium))
+                .foregroundColor(Color.white.opacity(0.82))
+                .frame(width: 28, height: 28)
+                .background(Circle().fill(.white.opacity(hover ? 0.12 : 0)))
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hover = $0 }
+        .help(help)
+    }
+}
+
+struct MoreMenuButton: View {
+    @EnvironmentObject private var state: AppState
+    @State private var hover = false
+
+    var body: some View {
+        Menu {
+            Section("View") {
+                ForEach(ViewMode.allCases) { mode in
+                    Button {
+                        state.setViewMode(mode)
+                    } label: {
+                        Label("\(mode.title)\(state.viewMode == mode ? "  ✓" : "")", systemImage: mode.symbol)
+                    }
+                }
+                Divider()
+                Button {
+                    state.toggleInspector()
+                } label: {
+                    Label(state.showInspector ? "Hide Inspector" : "Show Inspector", systemImage: "sidebar.right")
+                }
+                Button {
+                    state.setShowHiddenFiles(!state.showHiddenFiles)
+                } label: {
+                    Label(state.showHiddenFiles ? "Hide Hidden Files" : "Show Hidden Files", systemImage: state.showHiddenFiles ? "eye.slash" : "eye")
+                }
+                Button {
+                    state.showStatusBar.toggle()
+                } label: {
+                    Label(state.showStatusBar ? "Hide Status Bar" : "Show Status Bar", systemImage: "rectangle.bottomthird.inset.filled")
+                }
+            }
+            Section("Sort By") {
+                ForEach(SortField.allCases) { field in
+                    Button {
+                        state.setSort(field: field)
+                    } label: {
+                        Label("\(field.title)\(state.sortField == field ? (state.sortAscending ? "  ↑" : "  ↓") : "")", systemImage: field.symbol)
+                    }
+                }
+                Button {
+                    state.toggleSortDirection()
+                } label: {
+                    Label(state.sortAscending ? "Descending" : "Ascending", systemImage: state.sortAscending ? "arrow.down" : "arrow.up")
+                }
+            }
+            Section("Actions") {
+                Button { state.beginNewFolder() } label: { Label("New Folder", systemImage: "folder.badge.plus") }
+                Button { state.paste() } label: { Label("Paste Items", systemImage: "doc.on.clipboard") }.disabled(!state.canPaste)
+                Button { state.openCurrentInTerminal() } label: { Label("Open in Terminal", systemImage: "terminal") }
+                Button { state.appearanceSettings() } label: { Label("Settings…", systemImage: "gearshape") }
+            }
+        } label: {
+            Image(systemName: "ellipsis")
+                .font(.system(size: 13, weight: .bold))
+                .foregroundColor(Color.white.opacity(0.82))
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .frame(width: 28, height: 28)
+        .background(Circle().fill(.white.opacity(hover ? 0.12 : 0)))
+        .onHover { hover = $0 }
+        .help("More actions")
+    }
+}
+
+extension AppState {
+    func appearanceSettings() {
+        activeSheet = .settings
+    }
+}
+
+// MARK: - Search field
+
+struct SearchFieldView: View {
+    @EnvironmentObject private var state: AppState
+    @FocusState private var focused: Bool
+    let availableWidth: CGFloat
+
+    var body: some View {
+        HStack(spacing: 7) {
+            Image(systemName: state.isDeepSearching ? "arrow.triangle.2.circlepath" : "magnifyingglass")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundColor(Color.white.opacity(0.55))
+            TextField("Search \(state.displayTitle)", text: Binding(
+                get: { state.searchText },
+                set: { state.setSearchText($0) }
+            ))
+            .textFieldStyle(.plain)
+            .font(Theme.font(13.5, .regular))
+            .foregroundColor(.white)
+            .focused($focused)
+            .onSubmit {
+                if state.searchScope == .deep && state.effectiveQueryForSearch.isEmpty {
+                    state.setSearchScope(.deep)
+                }
+            }
+            if !state.searchText.isEmpty {
+                Button {
+                    state.setSearchText("")
+                } label: {
+                    Image(systemName: "xmark.circle.fill").font(.system(size: 11)).foregroundColor(.white.opacity(0.45))
+                }
+                .buttonStyle(.plain)
+            }
+            Button {
+                state.setSearchScope(state.searchScope == .folder ? .deep : .folder)
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: state.searchScope == .folder ? "folder" : "square.stack.3d.up")
+                        .font(.system(size: 9.5, weight: .semibold))
+                    Text(state.searchScope == .folder ? "Folder" : "Subfolders")
+                        .font(Theme.font(10.5, .semibold))
+                }
+                .foregroundColor(state.searchScope == .deep ? Color.white.opacity(0.95) : Color.white.opacity(0.6))
+                .padding(.horizontal, 9)
+                .frame(height: 22)
+                .background(
+                    Capsule().fill(state.searchScope == .deep ? Theme.accent.opacity(0.55) : Color.white.opacity(0.08))
+                )
+                .overlay(Capsule().strokeBorder(Color.white.opacity(0.12), lineWidth: 0.8))
+            }
+            .buttonStyle(.plain)
+            .help("Search scope: \(state.searchScope.title)")
+        }
+        .padding(.horizontal, 13)
+        .frame(width: max(200, availableWidth), height: 32)
+        .background(
+            Capsule(style: .continuous)
+                .fill(Color(r: 28, g: 29, b: 31).opacity(0.82))
+        )
+        .overlay(
+            Capsule(style: .continuous)
+                .strokeBorder(
+                    LinearGradient(colors: focused ? [Theme.accent.opacity(0.85), Color.white.opacity(0.14)] : [Color.white.opacity(0.22), Color.white.opacity(0.07)],
+                                   startPoint: .topLeading, endPoint: .bottomTrailing),
+                    lineWidth: 1.1
+                )
+        )
+        .shadow(color: Color.black.opacity(0.25), radius: 8, y: 4)
+        .onAppear { focused = true }
+        .onChange(of: state.searchFocusToken) { _, _ in focused = true }
+    }
+}
+
+extension AppState {
+    var effectiveQueryForSearch: String { searchText.trimmingCharacters(in: .whitespacesAndNewlines) }
+}
+
+// MARK: - Bottom status bar
+
+struct BottomStatusBar: View {
+    @EnvironmentObject private var state: AppState
+    let paneWidth: CGFloat
+
+    var body: some View {
+        HStack(spacing: 8) {
+            HStack(spacing: 4) {
+                ForEach(Array(state.breadcrumbs.enumerated()), id: \.element.id) { index, crumb in
+                    if index > 0 {
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 8, weight: .bold))
+                            .foregroundColor(Color.white.opacity(0.24))
+                    }
+                    Button {
+                        state.navigate(to: crumb)
+                    } label: {
+                        Text(crumb.title)
+                            .font(Theme.font(11, index == state.breadcrumbs.count - 1 ? .semibold : .regular))
+                            .foregroundColor(Color.white.opacity(index == state.breadcrumbs.count - 1 ? 0.72 : 0.46))
+                            .lineLimit(1)
+                            .padding(.horizontal, 6)
+                            .frame(height: 18)
+                            .background(
+                                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                    .fill(Color.white.opacity(0.0))
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .help(crumb.title)
+                }
+            }
+            Spacer(minLength: 10)
+            if state.isDeepSearching {
+                ProgressView().controlSize(.mini).scaleEffect(0.7)
+            }
+            Text(state.statusSummary)
+                .font(Theme.font(11, .regular))
+                .foregroundColor(Color.white.opacity(0.46))
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 18)
+        .frame(width: paneWidth, height: Theme.statusBarHeight)
+        .background(
+            ZStack {
+                Color.black.opacity(0.18)
+                LinearGradient(colors: [Color.white.opacity(0.035), Color.black.opacity(0.10)], startPoint: .top, endPoint: .bottom)
+            }
+        )
+        .overlay(alignment: .top) {
+            Rectangle().fill(Color.white.opacity(0.075)).frame(height: 1)
+        }
+        .clipped()
+    }
+}
+
+// MARK: - Toast
+
+struct ToastView: View {
+    @EnvironmentObject private var state: AppState
+    let toast: ToastMessage
+
+    var body: some View {
+        HStack(spacing: 9) {
+            Image(systemName: toast.symbol)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundColor(Theme.accent)
+            Text(toast.text)
+                .font(Theme.font(12.5, .medium))
+                .foregroundColor(Color.white.opacity(0.92))
+                .lineLimit(1)
+            if toast.undo != nil {
+                Button("Undo") {
+                    state.performUndoFromToast()
+                }
+                .buttonStyle(.plain)
+                .font(Theme.font(13, .semibold))
+                .foregroundColor(Color(r: 126, g: 166, b: 255))
+                .padding(.leading, 4)
+            } else {
+                Button {
+                    state.dismissToast()
+                } label: {
+                    Image(systemName: "xmark").font(.system(size: 9.5, weight: .bold)).foregroundColor(.white.opacity(0.4))
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal, 16)
+        .frame(height: 34)
+        .background(
+            Capsule(style: .continuous)
+                .fill(Color(r: 30, g: 31, b: 34).opacity(0.94))
+        )
+        .overlay(Capsule(style: .continuous).strokeBorder(Color.white.opacity(0.16), lineWidth: 1))
+        .shadow(color: Color.black.opacity(0.45), radius: 18, y: 8)
+        .padding(.bottom, 36)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+    }
+}

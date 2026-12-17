@@ -1,0 +1,303 @@
+import Foundation
+import AppKit
+import UniformTypeIdentifiers
+import CryptoKit
+import Darwin
+
+enum FileSystemError: LocalizedError {
+    case notFound
+    case invalidName
+    case alreadyExists
+    case generic(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .notFound: return "The item couldn't be found."
+        case .invalidName: return "That name can't be used. Try a different one."
+        case .alreadyExists: return "An item with that name already exists."
+        case .generic(let message): return message
+        }
+    }
+}
+
+struct VolumeInfo: Identifiable, Hashable {
+    let id: String
+    let name: String
+    let url: URL
+    let total: Int64
+    let free: Int64
+    let isInternal: Bool
+
+    var usedFraction: Double {
+        guard total > 0 else { return 0 }
+        return min(1, max(0, Double(total - free) / Double(total)))
+    }
+}
+
+struct NetworkSnapshot {
+    var hostName: String
+    var userName: String
+    var addresses: [String]
+    var volumes: [VolumeInfo]
+}
+
+enum FileSystemService {
+
+    // MARK: Listing
+
+    static let resourceKeys: [URLResourceKey] = [
+        .isDirectoryKey, .isPackageKey, .isApplicationKey, .isHiddenKey, .isSymbolicLinkKey,
+        .fileSizeKey, .creationDateKey, .contentModificationDateKey, .contentTypeKey, .tagNamesKey
+    ]
+
+    static func list(directory: URL, includeHidden: Bool) throws -> [FileItem] {
+        let fm = FileManager.default
+        let urls = try fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: resourceKeys, options: [])
+        var items: [FileItem] = []
+        items.reserveCapacity(urls.count)
+        for url in urls {
+            guard let item = makeItem(url: url, includeHidden: includeHidden) else { continue }
+            if !includeHidden && item.isHidden { continue }
+            items.append(item)
+        }
+        return items
+    }
+
+    static func makeItem(url: URL, includeHidden: Bool) -> FileItem? {
+        let values = try? url.resourceValues(forKeys: Set(resourceKeys))
+        let isDir = values?.isDirectory ?? false
+        let isPackage = values?.isPackage ?? false
+        let isApp = values?.isApplication ?? false
+        let rawHidden = (values?.isHidden ?? false) || url.lastPathComponent.hasPrefix(".")
+        let ext = url.pathExtension.lowercased()
+        let contentType = values?.contentType
+        let kind = detectKind(url: url, ext: ext, isDir: isDir, isPackage: isPackage, isApp: isApp, contentType: contentType)
+        let size = Int64(values?.fileSize ?? 0)
+        let created = values?.creationDate ?? Date()
+        let modified = values?.contentModificationDate ?? Date()
+        let tags = values?.tagNames ?? []
+        let name = url.lastPathComponent
+        var childCount: Int? = nil
+        if kind == .folder {
+            childCount = countChildren(of: url, includeHidden: includeHidden)
+        }
+        return FileItem(
+            id: url.standardizedFileURL.path,
+            name: name,
+            url: url,
+            kind: kind,
+            isDirectory: kind == .folder,
+            size: size,
+            createdAt: created,
+            modifiedAt: modified,
+            childCount: childCount,
+            tags: tags,
+            isHidden: rawHidden,
+            demoNodeID: nil,
+            isPackage: isPackage
+        )
+    }
+
+    static func countChildren(of directory: URL, includeHidden: Bool) -> Int {
+        // One shallow directory read, letting the OS skip hidden entries —
+        // previously this prefetched and then re-queried resource values for
+        // every child of every folder in the listing.
+        let fm = FileManager.default
+        if includeHidden {
+            return (try? fm.contentsOfDirectory(atPath: directory.path))?.count ?? 0
+        }
+        let urls = (try? fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])) ?? []
+        return urls.count
+    }
+
+    static func detectKind(url: URL, ext: String, isDir: Bool, isPackage: Bool, isApp: Bool, contentType: UTType?) -> FileKind {
+        if isApp || ext == "app" { return .application }
+        let designExts: Set<String> = ["fig", "sketch", "xd", "psd", "ai", "ae", "afdesign", "afphoto", "blend", "ase", "indd", "c4d", "fbx", "obj", "glb"]
+        let codeExts: Set<String> = ["swift", "js", "jsx", "ts", "tsx", "py", "rb", "rs", "go", "c", "h", "cpp", "hpp", "java", "kt", "kts", "sh", "zsh", "bash", "json", "yaml", "yml", "toml", "xml", "css", "scss", "sass", "less", "html", "htm", "php", "sql", "graphql", "vue", "svelte", "dart", "lua", "pl", "r", "m", "mm", "tsx"]
+        let textExts: Set<String> = ["txt", "md", "markdown", "rtf", "log", "csv", "tex", "nfo"]
+        let archiveExts: Set<String> = ["zip", "rar", "7z", "tar", "gz", "bz2", "xz", "dmg", "pkg", "iso", "xip", "tgz", "zst"]
+        let fontExts: Set<String> = ["ttf", "otf", "ttc", "woff", "woff2"]
+        let docExts: Set<String> = ["doc", "docx", "pages", "rtf", "rtfd", "odt"]
+        let sheetExts: Set<String> = ["xls", "xlsx", "numbers", "csv", "ods"]
+        let presExts: Set<String> = ["ppt", "pptx", "key", "odp"]
+
+        if designExts.contains(ext) { return .design }
+        if fontExts.contains(ext) { return .font }
+        if archiveExts.contains(ext) { return .archive }
+        if presExts.contains(ext) { return .presentation }
+        if sheetExts.contains(ext) { return ext == "csv" ? .spreadsheet : .spreadsheet }
+        if docExts.contains(ext) { return .document }
+        if codeExts.contains(ext) { return .code }
+        if ext == "pdf" { return .pdf }
+        if isDir { return .folder }
+        if let ct = contentType {
+            if ct.conforms(to: .image) { return .image }
+            if ct.conforms(to: .movie) || ct.conforms(to: .video) || ct.conforms(to: .audiovisualContent) { return .video }
+            if ct.conforms(to: .audio) { return .audio }
+            if ct.conforms(to: .pdf) { return .pdf }
+            if ct.conforms(to: .font) { return .font }
+            if ct.conforms(to: .archive) { return .archive }
+            if ct.conforms(to: .sourceCode) { return .code }
+            if ct.conforms(to: .spreadsheet) { return .spreadsheet }
+            if ct.conforms(to: .presentation) { return .presentation }
+            if ct.conforms(to: .image) { return .image }
+            if textExts.contains(ext) || ct.conforms(to: .plainText) || ct.conforms(to: .text) { return .text }
+            if ct.conforms(to: .content) && ext != "bin" { return .document }
+        }
+        if textExts.contains(ext) { return .text }
+        return .other
+    }
+
+    // MARK: Paths & names
+
+    static func uniqueURL(for name: String, in directory: URL, isDirectory: Bool = false) -> URL {
+        let fm = FileManager.default
+        var candidate = directory.appendingPathComponent(name, isDirectory: isDirectory)
+        guard fm.fileExists(atPath: candidate.path) else { return candidate }
+        let ns = name as NSString
+        let ext = ns.pathExtension
+        let base = ns.deletingPathExtension
+        var i = 2
+        while true {
+            let next = ext.isEmpty ? "\(base) \(i)" : "\(base) \(i).\(ext)"
+            candidate = directory.appendingPathComponent(next, isDirectory: isDirectory)
+            if !fm.fileExists(atPath: candidate.path) { return candidate }
+            i += 1
+        }
+    }
+
+    static func isValidName(_ name: String) -> Bool {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        return !trimmed.isEmpty && !trimmed.contains("/") && !trimmed.contains(":") && trimmed != "." && trimmed != ".."
+    }
+
+    static func createFolder(in directory: URL, named name: String = "New Folder") throws -> URL {
+        let url = uniqueURL(for: name, in: directory, isDirectory: true)
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
+        return url
+    }
+
+    static func rename(_ url: URL, to newName: String) throws -> URL {
+        guard isValidName(newName) else { throw FileSystemError.invalidName }
+        let dest = url.deletingLastPathComponent().appendingPathComponent(newName)
+        if dest.standardizedFileURL == url.standardizedFileURL { return url }
+        if FileManager.default.fileExists(atPath: dest.path) { throw FileSystemError.alreadyExists }
+        try FileManager.default.moveItem(at: url, to: dest)
+        return dest
+    }
+
+    static func duplicate(_ url: URL) throws -> URL {
+        let dir = url.deletingLastPathComponent()
+        let ns = url.lastPathComponent as NSString
+        let ext = ns.pathExtension
+        let base = ns.deletingPathExtension
+        let candidateName = ext.isEmpty ? "\(base) copy" : "\(base) copy.\(ext)"
+        let dest = uniqueURL(for: candidateName, in: dir, isDirectory: false)
+        try FileManager.default.copyItem(at: url, to: dest)
+        return dest
+    }
+
+    static func trash(_ url: URL) throws -> URL {
+        var resulting: NSURL?
+        try FileManager.default.trashItem(at: url, resultingItemURL: &resulting)
+        return (resulting as URL?) ?? url
+    }
+
+    static func copyItem(_ url: URL, into directory: URL) throws -> URL {
+        let dest = uniqueURL(for: url.lastPathComponent, in: directory)
+        try FileManager.default.copyItem(at: url, to: dest)
+        return dest
+    }
+
+    static func moveItem(_ url: URL, into directory: URL) throws -> URL {
+        let dest = directory.appendingPathComponent(url.lastPathComponent)
+        if dest.standardizedFileURL == url.standardizedFileURL { return url }
+        let final = uniqueURL(for: url.lastPathComponent, in: directory)
+        try FileManager.default.moveItem(at: url, to: final)
+        return final
+    }
+
+    static func compress(_ urls: [URL], in directory: URL) throws -> URL {
+        guard let first = urls.first else { throw FileSystemError.notFound }
+        let base = urls.count == 1 ? first.deletingPathExtension().lastPathComponent : "Archive"
+        let zipURL = uniqueURL(for: "\(base).zip", in: directory)
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
+        var args = ["-c", "-k", "--sequesterRsrc", "--keepParent"]
+        args.append(contentsOf: urls.map { $0.path })
+        args.append(zipURL.path)
+        p.arguments = args
+        try p.run()
+        p.waitUntilExit()
+        guard p.terminationStatus == 0 else { throw FileSystemError.generic("Compression failed.") }
+        return zipURL
+    }
+
+    static func sha256(of url: URL) -> String? {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? handle.close() }
+        var hasher = SHA256()
+        while true {
+            let data = (try? handle.read(upToCount: 1_048_576)) ?? Data()
+            if data.isEmpty { break }
+            hasher.update(data: data)
+        }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+
+    // MARK: Storage & network
+
+    static func volumeInfo(for url: URL) -> (total: Int64, free: Int64)? {
+        let values = try? url.resourceValues(forKeys: [.volumeTotalCapacityKey, .volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey])
+        guard let total = values?.volumeTotalCapacity else { return nil }
+        let free = values?.volumeAvailableCapacityForImportantUsage ?? Int64(values?.volumeAvailableCapacity ?? 0)
+        return (Int64(total), max(0, free))
+    }
+
+    static func volumes() -> [VolumeInfo] {
+        let keys: [URLResourceKey] = [.volumeNameKey, .volumeTotalCapacityKey, .volumeAvailableCapacityForImportantUsageKey,
+                                      .volumeAvailableCapacityKey, .volumeIsInternalKey, .volumeIsBrowsableKey]
+        let urls = FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: keys, options: [.skipHiddenVolumes]) ?? []
+        var out: [VolumeInfo] = []
+        for url in urls {
+            let v = try? url.resourceValues(forKeys: Set(keys))
+            let name = v?.volumeName ?? url.lastPathComponent
+            let total = Int64(v?.volumeTotalCapacity ?? 0)
+            let free = v?.volumeAvailableCapacityForImportantUsage ?? Int64(v?.volumeAvailableCapacity ?? 0)
+            out.append(VolumeInfo(id: url.path, name: name, url: url, total: total, free: free, isInternal: v?.volumeIsInternal ?? true))
+        }
+        return out.sorted { $0.isInternal && !$1.isInternal }
+    }
+
+    static func localIPv4Addresses() -> [String] {
+        var result: [String] = []
+        var ifaddr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddr) == 0, let first = ifaddr else { return result }
+        defer { freeifaddrs(ifaddr) }
+        var ptr: UnsafeMutablePointer<ifaddrs>? = first
+        while let current = ptr {
+            let interface = current.pointee
+            if interface.ifa_addr.pointee.sa_family == UInt8(AF_INET) {
+                let name = String(cString: interface.ifa_name)
+                if name != "lo0" {
+                    var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                    if getnameinfo(interface.ifa_addr, socklen_t(interface.ifa_addr.pointee.sa_len), &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0 {
+                        let ip = String(cString: host)
+                        if !result.contains(ip) { result.append(ip) }
+                    }
+                }
+            }
+            ptr = interface.ifa_next
+        }
+        return result
+    }
+
+    static func networkSnapshot() -> NetworkSnapshot {
+        let host = ProcessInfo.processInfo.hostName.replacingOccurrences(of: ".local", with: "")
+        return NetworkSnapshot(hostName: host, userName: NSUserName(), addresses: localIPv4Addresses(), volumes: volumes())
+    }
+
+    static func defaultDownloadsURL() -> URL {
+        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Downloads", isDirectory: true)
+    }
+}

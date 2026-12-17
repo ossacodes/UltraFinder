@@ -1,0 +1,1375 @@
+import SwiftUI
+import AppKit
+import Combine
+import CryptoKit
+
+struct GridSection: Identifiable {
+    let bucket: DateBucket
+    var items: [FileItem]
+    var id: String { bucket.rawValue }
+}
+
+struct Breadcrumb: Identifiable, Hashable {
+    let id: String
+    let title: String
+    let demoNodeID: UUID?
+    let url: URL?
+    let isRoot: Bool
+}
+
+@MainActor
+final class AppState: ObservableObject {
+    static let shared = AppState()
+
+    // MARK: Navigation state
+    @Published var mode: DataMode
+    @Published var currentLocation: SidebarLocation = .downloads
+    @Published var demoRoots: [SidebarLocation: DemoNode]
+    @Published var demoFolderID: UUID?
+    @Published var liveURL: URL?
+    @Published var displayTitle: String = "Downloads"
+    @Published var items: [FileItem] = []
+    @Published var isLoading = false
+    @Published var loadError: String?
+    @Published var history: [HistoryEntry] = []
+    @Published var historyIndex: Int = -1
+
+    // MARK: View options
+    @Published var viewMode: ViewMode
+    @Published var sortField: SortField
+    @Published var sortAscending: Bool
+    @Published var showHiddenFiles: Bool
+    @Published var showCounts: Bool
+    @Published var showInspector: Bool = false
+    @Published var showStatusBar: Bool = true
+    /// Column count of the icon grid for the current pane width; kept in sync
+    /// by the grid so keyboard navigation jumps rows correctly.
+    @Published var gridColumnCount: Int = 4
+
+    // MARK: Search
+    @Published var searchText: String = ""
+    @Published var isSearchActive: Bool = false
+    @Published var searchScope: SearchScope
+    @Published var deepSearchResults: [FileItem] = []
+    @Published var isDeepSearching: Bool = false
+    @Published var searchFocusToken = UUID()
+    private var deepSearchTask: Task<Void, Never>?
+
+    // MARK: Selection & overlays
+    @Published var selection: Set<String> = []
+    @Published var lastSelectedID: String?
+    @Published var scrollTarget: String?
+    @Published var quickLook: QuickLookPayload?
+    @Published var activeSheet: ActiveSheet?
+    @Published var showCommandPalette: Bool = false
+    @Published var toast: ToastMessage?
+    @Published var clipboard: ClipboardPayload?
+    @Published var inspectorHashes: [String: String] = [:]
+    @Published var hashingIDs: Set<String> = []
+
+    // MARK: Private
+    let homeURL: URL = FileManager.default.homeDirectoryForCurrentUser
+    private var loadGeneration = 0
+    private var toastTask: Task<Void, Never>?
+    private let defaults = UserDefaults.standard
+    private var pendingSelectName: String?
+
+    var homeDisplayName: String {
+        FileManager.default.homeDirectoryForCurrentUser.lastPathComponent
+    }
+
+    // MARK: Init
+
+    private init() {
+        let d = UserDefaults.standard
+        let arguments = CommandLine.arguments
+        func argValue(_ prefix: String) -> String? {
+            arguments.first(where: { $0.hasPrefix(prefix) })?.dropFirst(prefix.count).description
+        }
+        let persistedMode = d.string(forKey: "uf.mode").flatMap(DataMode.init(rawValue:)) ?? .demo
+        var startMode = persistedMode
+        if arguments.contains("--live") { startMode = .live }
+        if arguments.contains("--demo") { startMode = .demo }
+        mode = startMode
+        viewMode = (argValue("--view=").flatMap(ViewMode.init(rawValue:))
+                    ?? d.string(forKey: "uf.viewMode").flatMap(ViewMode.init(rawValue:)) ?? .grid)
+        sortField = d.string(forKey: "uf.sortField").flatMap(SortField.init(rawValue:)) ?? .dateModified
+        sortAscending = d.object(forKey: "uf.sortAscending") as? Bool ?? false
+        showHiddenFiles = d.bool(forKey: "uf.showHidden")
+        showCounts = d.object(forKey: "uf.showCounts") as? Bool ?? true
+        searchScope = d.string(forKey: "uf.searchScope").flatMap(SearchScope.init(rawValue:)) ?? .folder
+        demoRoots = DemoLibrary.makeRoots()
+        showInspector = arguments.contains("--inspector")
+        if arguments.contains("--hidden") { showHiddenFiles = true }
+
+        bootstrapNavigation()
+
+        if let folder = argValue("--open-demo=") { openDemoFolder(named: folder, recordHistory: true) }
+        if let name = argValue("--select=") { pendingSelectName = name; selectByName(name) }
+        if let text = argValue("--search=") {
+            isSearchActive = true
+            if text.hasPrefix("deep:") { searchScope = .deep; setSearchText(String(text.dropFirst(5))) }
+            else { setSearchText(text) }
+            searchFocusToken = UUID()
+        }
+        if arguments.contains("--palette") { showCommandPalette = true }
+        if arguments.contains("--quicklook"), let item = items.first(where: { $0.kind == .folder }) ?? items.first {
+            quickLook = QuickLookPayload(item: item)
+        }
+        if let sheet = argValue("--sheet=") {
+            switch sheet {
+            case "settings": activeSheet = .settings
+            case "shortcuts": activeSheet = .shortcuts
+            case "gotofolder": activeSheet = .goToFolder
+            case "newfolder": activeSheet = .newFolder
+            default: break
+            }
+        }
+    }
+
+    private func bootstrapNavigation() {
+        liveURL = currentLocation.liveURL(home: homeURL)
+        demoFolderID = nil
+        history = []
+        historyIndex = -1
+        loadCurrent()
+        pushHistory()
+    }
+
+    // MARK: Persistence helpers
+
+    private func persist() {
+        defaults.set(mode.rawValue, forKey: "uf.mode")
+        defaults.set(viewMode.rawValue, forKey: "uf.viewMode")
+        defaults.set(sortField.rawValue, forKey: "uf.sortField")
+        defaults.set(sortAscending, forKey: "uf.sortAscending")
+        defaults.set(showHiddenFiles, forKey: "uf.showHidden")
+        defaults.set(showCounts, forKey: "uf.showCounts")
+        defaults.set(searchScope.rawValue, forKey: "uf.searchScope")
+    }
+
+    // MARK: Derived content (cached)
+    //
+    // Filtering/sorting/grouping 400+ live items with locale-aware comparators
+    // costs milliseconds per pass, and views used to recompute it several
+    // times per render — so a mere selection change (which publishes) visibly
+    // stuttered. These are now computed once in `refreshDerived()` whenever
+    // their inputs change (items/search/sort/hidden/deep results), and are
+    // plain stored values for views to read during selection/hover renders.
+
+    @Published private(set) var filteredItems: [FileItem] = []
+    @Published private(set) var groupedSections: [GridSection] = []
+    @Published private(set) var flatSortedItems: [FileItem] = []
+    @Published private(set) var breadcrumbs: [Breadcrumb] = []
+    /// "12 GB available" style suffix, resolved once per folder load instead
+    /// of a volume resource-value lookup on every status-bar render.
+    @Published private(set) var cachedVolumeSummary: String?
+
+    private var itemByID: [String: FileItem] = [:]
+    private var gridRank: [String: Int] = [:]
+    private var flatRank: [String: Int] = [:]
+
+    private var effectiveQuery: String {
+        searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    var isDeepSearchResult: Bool {
+        isSearchActive && !effectiveQuery.isEmpty && searchScope == .deep
+    }
+
+    var sourceItems: [FileItem] {
+        isDeepSearchResult ? deepSearchResults : items
+    }
+
+    private func computeFilteredItems() -> [FileItem] {
+        var list = sourceItems
+        if !showHiddenFiles { list = list.filter { !$0.isHidden } }
+        if !effectiveQuery.isEmpty && !isDeepSearchResult {
+            let q = effectiveQuery
+            list = list.filter { $0.name.localizedCaseInsensitiveContains(q) || $0.kind.label.localizedCaseInsensitiveContains(q) }
+        }
+        return list
+    }
+
+    /// Rebuilds every cached derived collection. Call after any change to
+    /// items, search text/scope, hidden-files flag, sort order, current
+    /// location/mode, or deep-search results. Selection changes do not call
+    /// this — selecting stays a cheap publish + cell-level redraw.
+    func refreshDerived() {
+        let filtered = computeFilteredItems()
+        filteredItems = filtered
+        flatSortedItems = sortItems(filtered)
+
+        let now = Date()
+        var buckets: [DateBucket: [FileItem]] = [:]
+        for item in filtered {
+            let bucket = DateBucket.bucket(for: item.modifiedAt, now: now)
+            buckets[bucket, default: []].append(item)
+        }
+        groupedSections = DateBucket.allCases.compactMap { bucket in
+            guard let list = buckets[bucket], !list.isEmpty else { return nil }
+            return GridSection(bucket: bucket, items: sortItems(list))
+        }
+
+        itemByID = Dictionary(filtered.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        flatRank = Dictionary(flatSortedItems.enumerated().map { ($0.element.id, $0.offset) }, uniquingKeysWith: min)
+        gridRank = Dictionary(groupedSections.flatMap { $0.items }.enumerated().map { ($0.element.id, $0.offset) }, uniquingKeysWith: min)
+        breadcrumbs = computeBreadcrumbs()
+
+        if mode == .live, !currentLocation.isVirtual, let url = liveURL,
+           let info = FileSystemService.volumeInfo(for: url) {
+            cachedVolumeSummary = ByteCountFormatter.string(fromByteCount: info.free, countStyle: .file) + " available"
+        } else {
+            cachedVolumeSummary = nil
+        }
+    }
+
+    func compare(_ a: FileItem, _ b: FileItem) -> ComparisonResult {
+        let primary: ComparisonResult
+        switch sortField {
+        case .name:
+            primary = a.name.localizedStandardCompare(b.name)
+        case .dateModified:
+            primary = a.modifiedAt == b.modifiedAt ? .orderedSame : (a.modifiedAt < b.modifiedAt ? .orderedAscending : .orderedDescending)
+        case .size:
+            primary = a.size == b.size ? .orderedSame : (a.size < b.size ? .orderedAscending : .orderedDescending)
+        case .kind:
+            primary = a.kind.label.localizedStandardCompare(b.kind.label)
+        }
+        if primary == .orderedSame {
+            let tie = a.name.localizedStandardCompare(b.name)
+            return tie == .orderedSame ? a.id.compare(b.id) : tie
+        }
+        if sortAscending { return primary }
+        return primary == .orderedAscending ? .orderedDescending : .orderedAscending
+    }
+
+    func sortItems(_ list: [FileItem]) -> [FileItem] {
+        list.sorted { compare($0, $1) == .orderedAscending }
+    }
+
+    /// Order used for keyboard navigation and cmd-click range selection.
+    var orderedItems: [FileItem] {
+        viewMode == .grid ? groupedSections.flatMap { $0.items } : flatSortedItems
+    }
+
+    var selectedItems: [FileItem] {
+        guard !selection.isEmpty else { return [] }
+        let ranks = viewMode == .grid ? gridRank : flatRank
+        let selected = selection.compactMap { itemByID[$0] }
+        if !selected.isEmpty {
+            return selected.sorted { (ranks[$0.id] ?? Int.max) < (ranks[$1.id] ?? Int.max) }
+        }
+        // Selection can briefly outlive a reload or a filter change.
+        return items.filter { selection.contains($0.id) }
+    }
+
+    var primarySelectedItem: FileItem? {
+        selectedItems.first
+    }
+
+    var statusSummary: String {
+        let count = filteredItems.count
+        let itemWord = count == 1 ? "item" : "items"
+        if !selection.isEmpty {
+            let sel = selectedItems
+            let size = sel.reduce(Int64(0)) { $0 + $1.size }
+            let sizeText = size > 0 && sel.contains(where: { !$0.isFolder }) ? " · " + ByteCountFormatter.string(fromByteCount: size, countStyle: .file) : ""
+            return "\(sel.count) of \(count) \(itemWord) selected\(sizeText)"
+        }
+        var text = "\(count) \(itemWord)"
+        if isDeepSearchResult && isDeepSearching { text = "Searching…" }
+        if let cachedVolumeSummary {
+            text += " · \(cachedVolumeSummary)"
+        }
+        return text
+    }
+
+    /// Current folder URL for live browsing, or nil in demo/virtual locations.
+    var currentBrowsingURL: URL? {
+        guard mode == .live, !currentLocation.isVirtual else { return nil }
+        return liveURL
+    }
+
+    // MARK: Breadcrumbs
+
+    private func computeBreadcrumbs() -> [Breadcrumb] {
+        if currentLocation.isVirtual {
+            return [Breadcrumb(id: "virtual-\(currentLocation.rawValue)", title: displayTitle, demoNodeID: nil, url: nil, isRoot: true)]
+        }
+        if mode == .demo {
+            guard let root = demoRoots[currentLocation] else { return [] }
+            let folder = demoFolderID.flatMap { DemoTree.find($0, in: root) } ?? root
+            let chain = DemoTree.path(to: folder.id, in: root)
+            return chain.enumerated().map { index, node in
+                Breadcrumb(id: "demo-\(node.id.uuidString)", title: node.name, demoNodeID: node.id,
+                           url: nil, isRoot: index == 0)
+            }
+        }
+        guard let url = liveURL else { return [] }
+        let standardized = url.standardizedFileURL
+        var result: [Breadcrumb] = []
+        if let rootLoc = currentLocation.liveURL(home: homeURL), rootLoc.standardizedFileURL.path == standardized.path {
+            let title = currentLocation.title(mode: .live, homeName: homeDisplayName)
+            return [Breadcrumb(id: "live-root", title: title, demoNodeID: nil, url: standardized, isRoot: true)]
+        }
+        // Build chain relative to the sidebar root when possible, otherwise relative to home.
+        let base: URL
+        if let rootLoc = currentLocation.liveURL(home: homeURL),
+           standardized.path.hasPrefix(rootLoc.standardizedFileURL.path + "/") {
+            base = rootLoc.standardizedFileURL
+        } else if standardized.path.hasPrefix(homeURL.standardizedFileURL.path) {
+            base = homeURL.standardizedFileURL
+        } else {
+            base = URL(fileURLWithPath: "/")
+        }
+        var isFirst = true
+        if base.path != "/" {
+            let baseTitle = base.path == homeURL.standardizedFileURL.path
+                ? homeDisplayName
+                : (SidebarLocation.matching(url: base, home: homeURL)?.title(mode: .live, homeName: homeDisplayName) ?? base.lastPathComponent)
+            result.append(Breadcrumb(id: "live-\(base.path)", title: baseTitle, demoNodeID: nil, url: base, isRoot: true))
+            isFirst = false
+        }
+        let rel = String(standardized.path.dropFirst(base.path == "/" ? 1 : base.path.count))
+            .split(separator: "/").map(String.init)
+        var accum = base
+        for (i, comp) in rel.enumerated() {
+            accum.appendPathComponent(comp)
+            result.append(Breadcrumb(id: "live-\(accum.path)", title: comp, demoNodeID: nil, url: accum, isRoot: i == 0 && isFirst))
+        }
+        return result
+    }
+
+    // MARK: Toast
+
+    func showToast(_ text: String, symbol: String = "checkmark.circle.fill", undo: (() -> Void)? = nil) {
+        let message = ToastMessage(text: text, symbol: symbol, undo: undo)
+        withAnimation(.spring(response: 0.32, dampingFraction: 0.82)) {
+            toast = message
+        }
+        toastTask?.cancel()
+        toastTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: undo == nil ? 2_400_000_000 : 5_500_000_000)
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                if self?.toast?.id == message.id {
+                    withAnimation(.easeOut(duration: 0.2)) { self?.toast = nil }
+                }
+            }
+        }
+    }
+
+    func dismissToast() {
+        toastTask?.cancel()
+        withAnimation(.easeOut(duration: 0.18)) { toast = nil }
+    }
+
+    func performUndoFromToast() {
+        let action = toast?.undo
+        dismissToast()
+        action?()
+    }
+
+    // MARK: Loading
+
+    func loadCurrent() {
+        loadGeneration += 1
+        let generation = loadGeneration
+        loadError = nil
+        if quickLook != nil { quickLook = nil }
+
+        if currentLocation.isVirtual {
+            items = []
+            displayTitle = currentLocation.title(mode: mode, homeName: homeDisplayName)
+            isLoading = false
+            deepSearchResults = []
+            selection = []
+            refreshDerived()
+            return
+        }
+
+        switch mode {
+        case .demo:
+            guard let root = demoRoots[currentLocation] else {
+                items = []
+                displayTitle = currentLocation.title(mode: mode, homeName: homeDisplayName)
+                isLoading = false
+                refreshDerived()
+                return
+            }
+            let folder = demoFolderID.flatMap { DemoTree.find($0, in: root) } ?? root
+            if demoFolderID != nil && DemoTree.find(demoFolderID!, in: root) == nil { demoFolderID = nil }
+            let effectiveFolder = demoFolderID.flatMap { DemoTree.find($0, in: root) } ?? root
+            displayTitle = effectiveFolder.name
+            items = DemoTree.items(from: effectiveFolder.children)
+            isLoading = false
+            pruneSelection()
+            refreshDerived()
+            if let name = pendingSelectName { pendingSelectName = nil; selectByName(name) }
+            if isDeepSearchResult { runDeepSearch() }
+
+        case .live:
+            guard let url = liveURL else {
+                items = []
+                displayTitle = currentLocation.title(mode: mode, homeName: homeDisplayName)
+                isLoading = false
+                refreshDerived()
+                return
+            }
+            let folderName = url.lastPathComponent.isEmpty ? url.path : url.lastPathComponent
+            displayTitle = folderName
+            isLoading = true
+            items = []
+            selection = []
+            lastSelectedID = nil
+            deepSearchResults = []
+            refreshDerived()
+            let includeHidden = showHiddenFiles
+            let gen = generation
+            Task { [weak self] in
+                let result: Result<[FileItem], Error> = await Task.detached(priority: .userInitiated) {
+                    Result { try FileSystemService.list(directory: url, includeHidden: includeHidden) }
+                }.value
+                guard let self, self.loadGeneration == gen, self.mode == .live else { return }
+                self.isLoading = false
+                switch result {
+                case .success(let list):
+                    self.items = list
+                    let title = url.lastPathComponent.isEmpty ? url.path : url.lastPathComponent
+                    self.displayTitle = title
+                    self.pruneSelection()
+                    self.refreshDerived()
+                    if let name = self.pendingSelectName { self.pendingSelectName = nil; self.selectByName(name) }
+                    if self.isDeepSearchResult { self.runDeepSearch() }
+                case .failure(let error):
+                    self.items = []
+                    self.refreshDerived()
+                    let nsError = error as NSError
+                    if self.currentLocation == .icloud && !FileManager.default.fileExists(atPath: url.path) {
+                        self.loadError = "iCloud Drive isn’t set up on this Mac."
+                    } else if nsError.domain == NSCocoaErrorDomain && (nsError.code == 257 || nsError.code == 260) {
+                        self.loadError = "UltraFinder doesn’t have permission to view “\(self.displayTitle)”."
+                    } else {
+                        self.loadError = error.localizedDescription
+                    }
+                }
+            }
+        }
+    }
+
+    func refresh() {
+        loadCurrent()
+    }
+
+    private func pruneSelection() {
+        let valid = Set(items.map(\.id))
+        selection = selection.intersection(valid)
+        if let last = lastSelectedID, !valid.contains(last) { lastSelectedID = nil }
+    }
+
+    // MARK: History
+
+    private func makeCurrentEntry() -> HistoryEntry {
+        let nodeID: UUID?
+        if mode == .demo, !currentLocation.isVirtual {
+            if let root = demoRoots[currentLocation] {
+                let folder = demoFolderID.flatMap { DemoTree.find($0, in: root) } ?? root
+                nodeID = folder.id == root.id ? nil : folder.id
+            } else { nodeID = nil }
+        } else { nodeID = nil }
+        return HistoryEntry(mode: mode, location: currentLocation, demoNodeID: nodeID,
+                            liveURL: mode == .live ? liveURL : nil, displayTitle: displayTitle)
+    }
+
+    private func pushHistory() {
+        let entry = makeCurrentEntry()
+        if historyIndex >= 0, historyIndex < history.count, history[historyIndex] == entry { return }
+        if historyIndex < history.count - 1 {
+            history = Array(history.prefix(historyIndex + 1))
+        }
+        history.append(entry)
+        historyIndex = history.count - 1
+    }
+
+    private func apply(_ entry: HistoryEntry) {
+        mode = entry.mode
+        currentLocation = entry.location
+        demoFolderID = entry.demoNodeID
+        liveURL = entry.liveURL ?? entry.location.liveURL(home: homeURL)
+        searchText = ""
+        deepSearchResults = []
+        isSearchActive = false
+        showCommandPalette = false
+        loadCurrent()
+        persist()
+    }
+
+    var canGoBack: Bool { historyIndex > 0 }
+    var canGoForward: Bool { historyIndex >= 0 && historyIndex < history.count - 1 }
+
+    func goBack() {
+        guard canGoBack else { return }
+        historyIndex -= 1
+        apply(history[historyIndex])
+    }
+
+    func goForward() {
+        guard canGoForward else { return }
+        historyIndex += 1
+        apply(history[historyIndex])
+    }
+
+    // MARK: Navigation actions
+
+    func selectLocation(_ location: SidebarLocation, recordHistory: Bool = true) {
+        if currentLocation == location && demoFolderID == nil &&
+            (mode == .demo || liveURL == location.liveURL(home: homeURL) || location.isVirtual) {
+            loadCurrent()
+            return
+        }
+        currentLocation = location
+        demoFolderID = nil
+        liveURL = location.liveURL(home: homeURL)
+        clearSearchState()
+        loadCurrent()
+        if recordHistory { pushHistory() }
+    }
+
+    func setMode(_ newMode: DataMode) {
+        guard newMode != mode else { return }
+        mode = newMode
+        demoFolderID = nil
+        liveURL = currentLocation.liveURL(home: homeURL)
+        clearSearchState()
+        history = []
+        historyIndex = -1
+        loadCurrent()
+        pushHistory()
+        persist()
+        showToast(newMode == .live ? "Live Mac — browsing your real files" : "Demo Library — curated reference content",
+                  symbol: newMode == .live ? "internaldrive.fill" : "sparkles")
+    }
+
+    func openDemoFolder(named name: String, recordHistory: Bool) {
+        guard let root = demoRoots[currentLocation] else { return }
+        let current = demoFolderID.flatMap { DemoTree.find($0, in: root) } ?? root
+        if let target = current.children.first(where: { $0.name == name && $0.isDirectory }) {
+            openDemoNode(target, recordHistory: recordHistory)
+        }
+    }
+
+    private func openDemoNode(_ node: DemoNode, recordHistory: Bool = true) {
+        guard let root = demoRoots[currentLocation] else { return }
+        demoFolderID = node.id == root.id ? nil : node.id
+        clearSearchState()
+        loadCurrent()
+        if recordHistory { pushHistory() }
+    }
+
+    func openLiveFolder(_ url: URL, recordHistory: Bool = true) {
+        let standardized = url.standardizedFileURL
+        liveURL = standardized
+        if let match = SidebarLocation.matching(url: standardized, home: homeURL) {
+            currentLocation = match
+        }
+        clearSearchState()
+        loadCurrent()
+        if recordHistory { pushHistory() }
+    }
+
+    func open(_ item: FileItem) {
+        if item.kind == .folder {
+            if mode == .demo, let nodeID = item.demoNodeID, let root = demoRoots[currentLocation],
+               let node = DemoTree.find(nodeID, in: root) {
+                openDemoNode(node)
+            } else if let url = item.url {
+                openLiveFolder(url)
+            }
+            return
+        }
+        if mode == .live, let url = item.url {
+            NSWorkspace.shared.open(url)
+        } else if item.kind == .application {
+            showToast("Demo app — switch to Live Mac to launch real apps.", symbol: "info.circle.fill")
+        } else {
+            quickLook = QuickLookPayload(item: item)
+        }
+    }
+
+    func openSelected() {
+        guard let item = selectedItems.first else { return }
+        open(item)
+    }
+
+    func goUp() {
+        if currentLocation.isVirtual { return }
+        if mode == .demo {
+            guard let root = demoRoots[currentLocation] else { return }
+            guard let folderID = demoFolderID, let node = DemoTree.find(folderID, in: root) else { return }
+            let chain = DemoTree.path(to: node.id, in: root)
+            if chain.count >= 2 {
+                let parent = chain[chain.count - 2]
+                openDemoNode(parent)
+            }
+            return
+        }
+        guard let url = liveURL else { return }
+        let parent = url.deletingLastPathComponent().standardizedFileURL
+        guard parent.path != url.path, parent.path != "/" || url.path != "/" else { return }
+        if parent.path == "/" { return }
+        if let match = SidebarLocation.matching(url: parent, home: homeURL) {
+            currentLocation = match
+        } else {
+            // Keep sidebar highlight only if parent is still inside the highlighted root or home.
+            if let rootLoc = currentLocation.liveURL(home: homeURL) {
+                let rp = rootLoc.standardizedFileURL.path
+                if !(parent.path == rp || parent.path.hasPrefix(rp + "/")) {
+                    if parent.path == homeURL.standardizedFileURL.path {
+                        currentLocation = .home
+                    }
+                }
+            }
+        }
+        liveURL = parent
+        clearSearchState()
+        loadCurrent()
+        pushHistory()
+    }
+
+    func navigate(to breadcrumb: Breadcrumb) {
+        if currentLocation.isVirtual { return }
+        if mode == .demo {
+            guard let root = demoRoots[currentLocation] else { return }
+            if let nodeID = breadcrumb.demoNodeID, let node = DemoTree.find(nodeID, in: root) {
+                openDemoNode(node)
+            }
+        } else if let url = breadcrumb.url {
+            openLiveFolder(url)
+        }
+    }
+
+    /// Returns true when navigation succeeded; false lets the sheet show an error.
+    @discardableResult
+    func goToPath(_ rawPath: String) -> Bool {
+        var path = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !path.isEmpty else { return false }
+        if path.hasPrefix("~") {
+            path = homeURL.path + path.dropFirst()
+        }
+        if !path.hasPrefix("/") {
+            if mode == .live, let base = liveURL {
+                path = base.appendingPathComponent(path).path
+            } else {
+                path = "/Users/" + NSUserName() + "/" + path
+            }
+        }
+        let url = URL(fileURLWithPath: path).standardizedFileURL
+        var isDir: ObjCBool = false
+        if mode == .demo {
+            // Resolve demo paths by sidebar location + nested folder names, e.g. ~/Downloads/geist-font
+            var names = url.pathComponents.filter { $0 != "/" }
+            if names.first == "Users" {
+                names.removeFirst()
+                if !names.isEmpty { names.removeFirst() } // user name
+                if names.first == "byJWXN" { names.removeFirst() }
+            }
+            var location: SidebarLocation? = nil
+            var cursor: DemoNode? = nil
+            for comp in names {
+                let lower = comp.lowercased()
+                if let loc = SidebarLocation.allCases.first(where: {
+                    $0.title(mode: .demo, homeName: homeDisplayName).lowercased() == lower ||
+                    ($0 == .home && (lower == "~" || lower == NSUserName().lowercased()))
+                }) {
+                    location = loc
+                    cursor = demoRoots[loc]
+                    continue
+                }
+                if cursor == nil {
+                    location = currentLocation
+                    cursor = demoRoots[currentLocation]
+                }
+                guard let node = cursor, node.isDirectory else { return false }
+                if let next = node.children.first(where: { $0.isDirectory && $0.name.lowercased() == lower }) {
+                    cursor = next
+                } else {
+                    return false
+                }
+            }
+            let targetLocation = location ?? currentLocation
+            if targetLocation.isVirtual {
+                currentLocation = targetLocation
+                demoFolderID = nil
+                clearSearchState()
+                loadCurrent()
+                pushHistory()
+                return true
+            }
+            guard let root = demoRoots[targetLocation] else { return false }
+            let target = cursor ?? root
+            currentLocation = targetLocation
+            demoFolderID = target.id == root.id ? nil : target.id
+            clearSearchState()
+            loadCurrent()
+            pushHistory()
+            return true
+        }
+        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue else { return false }
+        if let match = SidebarLocation.matching(url: url, home: homeURL) {
+            currentLocation = match
+        } else if !url.path.hasPrefix(homeURL.standardizedFileURL.path) {
+            currentLocation = .home
+        }
+        openLiveFolder(url)
+        return true
+    }
+
+    // MARK: Selection
+
+    func handleClick(on item: FileItem, modifiers: NSEvent.ModifierFlags) {
+        if modifiers.contains(.command) {
+            if selection.contains(item.id) {
+                selection.remove(item.id)
+                if lastSelectedID == item.id { lastSelectedID = selection.first }
+            } else {
+                selection.insert(item.id)
+                lastSelectedID = item.id
+            }
+            return
+        }
+        if modifiers.contains(.shift), let anchorID = lastSelectedID,
+           let anchorIndex = orderedItems.firstIndex(where: { $0.id == anchorID }),
+           let targetIndex = orderedItems.firstIndex(where: { $0.id == item.id }) {
+            let lo = min(anchorIndex, targetIndex), hi = max(anchorIndex, targetIndex)
+            selection = Set(orderedItems[lo...hi].map(\.id))
+            return
+        }
+        selection = [item.id]
+        lastSelectedID = item.id
+    }
+
+    func clearSelection() {
+        selection = []
+        lastSelectedID = nil
+    }
+
+    func selectAll() {
+        selection = Set(filteredItems.map(\.id))
+        lastSelectedID = orderedItems.last?.id
+    }
+
+    func selectByName(_ name: String) {
+        if let item = orderedItems.first(where: { $0.name == name }) {
+            selection = [item.id]
+            lastSelectedID = item.id
+            scrollTarget = item.id
+        }
+    }
+
+    func consumeScrollTarget() -> String? {
+        let target = scrollTarget
+        scrollTarget = nil
+        return target
+    }
+
+    func moveSelection(_ direction: MoveCommand) {
+        let order = orderedItems
+        guard !order.isEmpty else { return }
+        var index: Int
+        if let firstID = lastSelectedID ?? selection.first, let idx = order.firstIndex(where: { $0.id == firstID }) {
+            index = idx
+        } else {
+            index = direction == .left || direction == .up ? order.count : -1
+        }
+        let columns = viewMode == .grid ? max(1, gridColumnCount) : 1
+        switch direction {
+        case .left: index -= 1
+        case .right: index += 1
+        case .up: index -= columns
+        case .down: index += columns
+        }
+        index = max(0, min(order.count - 1, index))
+        let item = order[index]
+        selection = [item.id]
+        lastSelectedID = item.id
+        scrollTarget = item.id
+    }
+
+    enum MoveCommand { case left, right, up, down }
+
+    // MARK: Search
+
+    func clearSearchState() {
+        deepSearchTask?.cancel()
+        searchText = ""
+        deepSearchResults = []
+        isDeepSearching = false
+        isSearchActive = false
+        refreshDerived()
+    }
+
+    func beginSearch() {
+        isSearchActive = true
+        searchFocusToken = UUID()
+        refreshDerived()
+    }
+
+    func closeSearch() {
+        clearSearchState()
+    }
+
+    func setSearchText(_ text: String) {
+        if searchText == text { return }
+        searchText = text
+        if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            deepSearchTask?.cancel()
+            deepSearchResults = []
+            isDeepSearching = false
+            refreshDerived()
+            return
+        }
+        refreshDerived()
+        if searchScope == .deep { runDeepSearch() }
+    }
+
+    func setSearchScope(_ scope: SearchScope) {
+        guard scope != searchScope else { return }
+        searchScope = scope
+        persist()
+        if isSearchActive && !effectiveQuery.isEmpty && scope == .deep {
+            refreshDerived()
+            runDeepSearch()
+        } else if scope == .folder {
+            deepSearchTask?.cancel()
+            deepSearchResults = []
+            isDeepSearching = false
+            refreshDerived()
+        }
+    }
+
+    private func runDeepSearch() {
+        deepSearchTask?.cancel()
+        let query = effectiveQuery
+        guard !query.isEmpty else { return }
+        if currentLocation.isVirtual { deepSearchResults = []; refreshDerived(); return }
+        if mode == .demo {
+            guard let root = demoRoots[currentLocation] else { deepSearchResults = []; refreshDerived(); return }
+            let baseFolder = demoFolderID.flatMap { DemoTree.find($0, in: root) } ?? root
+            let includeHidden = showHiddenFiles
+            var found: [FileItem] = []
+            func walk(_ node: DemoNode) {
+                for child in node.children {
+                    if found.count >= 250 { return }
+                    if !includeHidden && child.isHidden { continue }
+                    if child.name.localizedCaseInsensitiveContains(query) {
+                        found.append(DemoTree.fileItem(from: child))
+                    }
+                    if child.isDirectory { walk(child) }
+                }
+            }
+            walk(baseFolder)
+            deepSearchResults = found
+            isDeepSearching = false
+            refreshDerived()
+            return
+        }
+        guard let base = liveURL else { deepSearchResults = []; refreshDerived(); return }
+        let includeHidden = showHiddenFiles
+        isDeepSearching = true
+        deepSearchResults = []
+        deepSearchTask = Task { [weak self] in
+            let results: [FileItem] = await Task.detached(priority: .userInitiated) {
+                var found: [FileItem] = []
+                let keys: [URLResourceKey] = [.isDirectoryKey, .isRegularFileKey, .isHiddenKey, .isPackageKey, .nameKey]
+                guard let enumerator = FileManager.default.enumerator(at: base, includingPropertiesForKeys: keys,
+                                                                     options: includeHidden ? [] : [.skipsHiddenFiles]) else { return found }
+                var steps = 0
+                for case let url as URL in enumerator {
+                    steps += 1
+                    if steps % 64 == 0 && Task.isCancelled { break }
+                    if found.count >= 250 { break }
+                    let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .isPackageKey])
+                    if (values?.isDirectory ?? false) && (values?.isPackage ?? false) { enumerator.skipDescendants() }
+                    let name = url.lastPathComponent
+                    if name.localizedCaseInsensitiveContains(query), let item = FileSystemService.makeItem(url: url, includeHidden: includeHidden) {
+                        found.append(item)
+                    }
+                }
+                return found
+            }.value
+            guard let self, !Task.isCancelled else { return }
+            if self.isDeepSearchResult && self.effectiveQuery == query {
+                self.deepSearchResults = results
+                self.isDeepSearching = false
+                self.refreshDerived()
+            }
+        }
+    }
+
+    // MARK: View options
+
+    func setViewMode(_ newMode: ViewMode) {
+        guard newMode != viewMode else { return }
+        withAnimation(.easeInOut(duration: 0.18)) { viewMode = newMode }
+        persist()
+    }
+
+    func setSort(field: SortField, ascending: Bool? = nil) {
+        if sortField == field, let ascending {
+            sortAscending = ascending
+        } else if sortField == field {
+            sortAscending.toggle()
+        } else {
+            sortField = field
+            sortAscending = ascending ?? (field == .name || field == .kind)
+        }
+        persist()
+        refreshDerived()
+    }
+
+    func toggleSortDirection() {
+        sortAscending.toggle()
+        persist()
+        refreshDerived()
+    }
+
+    func setShowHiddenFiles(_ value: Bool) {
+        guard value != showHiddenFiles else { return }
+        showHiddenFiles = value
+        persist()
+        refreshDerived()
+        if mode == .live {
+            loadCurrent()
+        } else if isDeepSearchResult { runDeepSearch() }
+    }
+
+    func setShowCounts(_ value: Bool) {
+        showCounts = value
+        persist()
+    }
+
+    func setGridColumnCount(_ count: Int) {
+        let clamped = max(1, count)
+        if gridColumnCount != clamped { gridColumnCount = clamped }
+    }
+
+    func toggleInspector() {
+        withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
+            showInspector.toggle()
+        }
+    }
+
+    // MARK: File operations
+
+    private var currentDemoFolder: DemoNode? {
+        guard mode == .demo, let root = demoRoots[currentLocation] else { return nil }
+        return demoFolderID.flatMap { DemoTree.find($0, in: root) } ?? root
+    }
+
+    private func demoCopyName(for name: String, in parent: DemoNode) -> String {
+        let ns = name as NSString
+        let ext = ns.pathExtension
+        let stem = ns.deletingPathExtension
+        let copyBase = ext.isEmpty ? "\(stem) copy" : "\(stem) copy.\(ext)"
+        return uniqueDemoName(base: copyBase, in: parent)
+    }
+
+    private func uniqueDemoName(base: String, in parent: DemoNode) -> String {
+        let existing = Set(parent.children.map(\.name))
+        if !existing.contains(base) { return base }
+        let ns = base as NSString
+        let ext = ns.pathExtension
+        let stem = ns.deletingPathExtension
+        var i = 2
+        while true {
+            let candidate = ext.isEmpty ? "\(stem) \(i)" : "\(stem) \(i).\(ext)"
+            if !existing.contains(candidate) { return candidate }
+            i += 1
+        }
+    }
+
+    func beginNewFolder() {
+        guard !currentLocation.isVirtual else { return }
+        activeSheet = .newFolder
+    }
+
+    /// Validation message for the New Folder sheet (nil when the name is usable).
+    func newFolderValidationError(for rawName: String) -> String? {
+        let name = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if name.isEmpty { return "Please enter a folder name." }
+        if !FileSystemService.isValidName(name) { return "Folder names can’t contain “/” or “:”." }
+        if items.contains(where: { $0.name.localizedCaseInsensitiveCompare(name) == .orderedSame }) {
+            return "An item named “\(name)” already exists here."
+        }
+        return nil
+    }
+
+    /// Creates a folder with the given name in the current location (sheet flow).
+    @discardableResult
+    func createFolder(named rawName: String) -> Bool {
+        let name = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard newFolderValidationError(for: name) == nil, !currentLocation.isVirtual else { return false }
+        switch mode {
+        case .demo:
+            guard let root = demoRoots[currentLocation] else { return false }
+            let folder = demoFolderID.flatMap { DemoTree.find($0, in: root) } ?? root
+            let node = DemoNode(name: name, kind: .folder, modifiedAt: Date())
+            folder.children.insert(node, at: 0)
+            loadCurrent()
+            selectByName(name)
+            showToast("Created folder “\(name)”", symbol: "folder.badge.plus")
+            return true
+        case .live:
+            guard let dir = liveURL else { return false }
+            do {
+                let url = try FileSystemService.createFolder(in: dir, named: name)
+                pendingSelectName = url.lastPathComponent
+                loadCurrent()
+                showToast("Created folder “\(name)”", symbol: "folder.badge.plus")
+                return true
+            } catch {
+                showToast(error.localizedDescription, symbol: "exclamationmark.triangle.fill")
+                return false
+            }
+        }
+    }
+
+    func commitRename(item: FileItem, to rawName: String) {
+        let newName = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard FileSystemService.isValidName(newName) else {
+            showToast("That name can’t be used.", symbol: "exclamationmark.triangle.fill")
+            return
+        }
+        guard newName != item.name else { return }
+        if mode == .demo {
+            if let nodeID = item.demoNodeID, let root = demoRoots[currentLocation], let node = DemoTree.find(nodeID, in: root) {
+                guard let parent = DemoTree.findParent(of: nodeID, in: root)?.parent else { return }
+                if parent.children.contains(where: { $0.id != nodeID && $0.name == newName }) {
+                    showToast("An item named “\(newName)” already exists.", symbol: "exclamationmark.triangle.fill")
+                    return
+                }
+                let old = node.name
+                node.name = newName
+                if let ext = newName.split(separator: ".").last, newName.contains("."), node.kind != .folder {
+                    node.kind = FileSystemService.detectKind(url: URL(fileURLWithPath: newName), ext: String(ext).lowercased(), isDir: false, isPackage: false, isApp: false, contentType: nil)
+                }
+                loadCurrent()
+                selectByName(newName)
+                showToast("Renamed “\(old)” to “\(newName)”", undo: { [weak self] in
+                    node.name = old
+                    self?.loadCurrent()
+                    self?.showToast("Rename undone")
+                })
+            }
+        } else if let url = item.url {
+            do {
+                let newURL = try FileSystemService.rename(url, to: newName)
+                pendingSelectName = newURL.lastPathComponent
+                loadCurrent()
+                showToast("Renamed to “\(newName)”")
+            } catch {
+                showToast(error.localizedDescription, symbol: "exclamationmark.triangle.fill")
+            }
+        }
+    }
+
+    func duplicateSelected() {
+        let targets = selectedItems.isEmpty ? (primarySelectedItem.map { [$0] } ?? []) : selectedItems
+        guard !targets.isEmpty else { return }
+        if mode == .demo {
+            var newIDs: [String] = []
+            for item in targets {
+                guard let nodeID = item.demoNodeID, let root = demoRoots[currentLocation],
+                      let node = DemoTree.find(nodeID, in: root),
+                      let found = DemoTree.findParent(of: nodeID, in: root) else { continue }
+                let clone = node.clone()
+                clone.name = demoCopyName(for: node.name, in: found.parent)
+                // Keep the clone near the original in the list.
+                let insertAt = min(found.parent.children.count, found.index + 1)
+                found.parent.children.insert(clone, at: insertAt)
+                clone.modifiedAt = Date()
+                newIDs.append("demo:\(clone.id.uuidString)")
+            }
+            loadCurrent()
+            selection = Set(newIDs)
+            showToast(targets.count == 1 ? "Duplicated item" : "Duplicated \(targets.count) items")
+        } else {
+            var newURLs: [URL] = []
+            for item in targets {
+                guard let url = item.url else { continue }
+                if let dest = try? FileSystemService.duplicate(url) { newURLs.append(dest) }
+            }
+            pendingSelectName = newURLs.last?.lastPathComponent
+            loadCurrent()
+            if newURLs.isEmpty { showToast("Couldn’t duplicate the selection.", symbol: "exclamationmark.triangle.fill") }
+            else { showToast(newURLs.count == 1 ? "Duplicated item" : "Duplicated \(newURLs.count) items") }
+        }
+    }
+
+    func trashSelected() {
+        let targets = selectedItems
+        guard !targets.isEmpty else { return }
+        if mode == .demo {
+            guard let root = demoRoots[currentLocation] else { return }
+            struct Removed { let node: DemoNode; let parent: DemoNode; let index: Int }
+            var removed: [Removed] = []
+            for item in targets {
+                guard let nodeID = item.demoNodeID, let found = DemoTree.findParent(of: nodeID, in: root) else { continue }
+                let node = found.parent.children.remove(at: found.index)
+                removed.append(Removed(node: node, parent: found.parent, index: found.index))
+            }
+            loadCurrent()
+            guard !removed.isEmpty else { return }
+            let count = removed.count
+            showToast(count == 1 ? "Moved “\(removed[0].node.name)” to Trash" : "Moved \(count) items to Trash", symbol: "trash.fill", undo: { [weak self] in
+                for r in removed.reversed() {
+                    let idx = min(r.index, r.parent.children.count)
+                    r.parent.children.insert(r.node, at: idx)
+                }
+                self?.loadCurrent()
+                self?.showToast("Put back \(count == 1 ? "item" : "\(count) items")")
+            })
+        } else {
+            struct Trashed { let original: URL; let trashed: URL }
+            var trashed: [Trashed] = []
+            var failed = 0
+            for item in targets {
+                guard let url = item.url else { continue }
+                do {
+                    let result = try FileSystemService.trash(url)
+                    trashed.append(Trashed(original: url, trashed: result))
+                } catch { failed += 1 }
+            }
+            loadCurrent()
+            if trashed.isEmpty {
+                showToast("Couldn’t move items to Trash.", symbol: "exclamationmark.triangle.fill")
+                return
+            }
+            let count = trashed.count
+            var message = count == 1 ? "Moved “\(trashed[0].original.lastPathComponent)” to Trash" : "Moved \(count) items to Trash"
+            if failed > 0 { message += " · \(failed) failed" }
+            showToast(message, symbol: "trash.fill", undo: { [weak self] in
+                var restored = 0
+                for t in trashed {
+                    if (try? FileSystemService.moveItem(t.trashed, into: t.original.deletingLastPathComponent())) != nil { restored += 1 }
+                }
+                self?.loadCurrent()
+                self?.showToast(restored == count ? "Put back \(restored) \(restored == 1 ? "item" : "items")" : "Restored \(restored) of \(count) items")
+            })
+        }
+    }
+
+    func copySelected() {
+        let targets = selectedItems
+        guard !targets.isEmpty else { return }
+        clipboard = ClipboardPayload(items: targets, isCut: false, sourceMode: mode,
+                                     sourceDemoParentID: currentDemoFolder?.id, sourceURL: liveURL)
+        showToast(targets.count == 1 ? "Copied “\(targets[0].name)”" : "Copied \(targets.count) items", symbol: "doc.on.doc.fill")
+    }
+
+    func cutSelected() {
+        let targets = selectedItems
+        guard !targets.isEmpty else { return }
+        clipboard = ClipboardPayload(items: targets, isCut: true, sourceMode: mode,
+                                     sourceDemoParentID: currentDemoFolder?.id, sourceURL: liveURL)
+        showToast(targets.count == 1 ? "Cut “\(targets[0].name)”" : "Cut \(targets.count) items", symbol: "scissors")
+    }
+
+    var canPaste: Bool {
+        guard let clip = clipboard, !currentLocation.isVirtual else { return false }
+        return clip.sourceMode == mode
+    }
+
+    func paste() {
+        guard let clip = clipboard, clip.sourceMode == mode else {
+            if clipboard != nil { showToast("Clipboard items come from the other mode.", symbol: "info.circle.fill") }
+            return
+        }
+        if mode == .demo {
+            guard let dest = currentDemoFolder else { return }
+            let rootIDs = Set(demoRoots.values.map(\.id))
+            var pastedIDs: [String] = []
+            for item in clip.items {
+                guard let nodeID = item.demoNodeID, let root = demoRoots[currentLocation],
+                      let node = DemoTree.find(nodeID, in: root) else { continue }
+                if clip.isCut {
+                    guard let found = DemoTree.findParent(of: nodeID, in: root) else { continue }
+                    if found.parent.id == dest.id { continue }
+                    if found.parent.children.contains(where: { $0.name == node.name }) {
+                        node.name = uniqueDemoName(base: node.name, in: dest)
+                    }
+                    found.parent.children.remove(at: found.index)
+                    dest.children.append(node)
+                    node.modifiedAt = Date()
+                    pastedIDs.append("demo:\(node.id.uuidString)")
+                } else {
+                    let clone = node.clone()
+                    clone.name = demoCopyName(for: node.name, in: dest)
+                    clone.modifiedAt = Date()
+                    clone.createdAt = Date()
+                    dest.children.append(clone)
+                    pastedIDs.append("demo:\(clone.id.uuidString)")
+                }
+            }
+            _ = rootIDs
+            if clip.isCut { clipboard = nil }
+            loadCurrent()
+            selection = Set(pastedIDs)
+            showToast(clip.items.count == 1 ? "Pasted item" : "Pasted \(clip.items.count) items", symbol: "doc.on.clipboard.fill")
+        } else {
+            guard let dest = liveURL, !clip.isCut || dest != clip.sourceURL?.standardizedFileURL else {
+                showToast("Items are already in this folder.", symbol: "info.circle.fill")
+                return
+            }
+            var pastedURLs: [URL] = []
+            var failed = 0
+            for item in clip.items {
+                guard let url = item.url else { continue }
+                do {
+                    let result = clip.isCut ? try FileSystemService.moveItem(url, into: dest) : try FileSystemService.copyItem(url, into: dest)
+                    pastedURLs.append(result)
+                } catch { failed += 1 }
+            }
+            if clip.isCut { clipboard = nil }
+            pendingSelectName = pastedURLs.last?.lastPathComponent
+            loadCurrent()
+            if pastedURLs.isEmpty {
+                showToast("Nothing was pasted.", symbol: "exclamationmark.triangle.fill")
+            } else {
+                let failedText = failed > 0 ? " · \(failed) failed" : ""
+                showToast(pastedURLs.count == 1 ? "Pasted “\(pastedURLs[0].lastPathComponent)”\(failedText)" : "Pasted \(pastedURLs.count) items\(failedText)", symbol: "doc.on.clipboard.fill")
+            }
+        }
+    }
+
+    func compressSelected() {
+        let targets = selectedItems
+        guard !targets.isEmpty else { return }
+        if mode == .demo {
+            guard let folder = currentDemoFolder else { return }
+            let total = targets.reduce(Int64(0)) { $0 + max($1.size, 2048) }
+            let base = targets.count == 1 ? (targets[0].name as NSString).deletingPathExtension : "Archive"
+            let zip = DemoNode(name: uniqueDemoName(base: "\(base).zip", in: folder), kind: .archive, size: max(4096, total / 2),
+                               createdAt: Date(), modifiedAt: Date(), tags: [])
+            folder.children.append(zip)
+            loadCurrent()
+            selectByName(zip.name)
+            showToast("Compressed \(targets.count) \(targets.count == 1 ? "item" : "items") into “\(zip.name)”", symbol: "archivebox.fill")
+        } else {
+            guard let dir = liveURL else { return }
+            let urls = targets.compactMap(\.url)
+            do {
+                let zip = try FileSystemService.compress(urls, in: dir)
+                pendingSelectName = zip.lastPathComponent
+                loadCurrent()
+                showToast("Compressed into “\(zip.lastPathComponent)”", symbol: "archivebox.fill")
+            } catch {
+                showToast(error.localizedDescription, symbol: "exclamationmark.triangle.fill")
+            }
+        }
+    }
+
+    func copyPath(of item: FileItem) {
+        let path: String
+        if mode == .demo {
+            let chain = breadcrumbs.map(\.title)
+            path = "~/" + chain.joined(separator: "/")
+        } else {
+            path = item.url?.path ?? item.name
+        }
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(path, forType: .string)
+        showToast("Copied path", symbol: "link")
+    }
+
+    func revealInFinder(_ item: FileItem) {
+        if mode == .live, let url = item.url {
+            NSWorkspace.shared.activateFileViewerSelecting([url])
+        } else {
+            showToast("Reveal in Finder is available for real files in Live Mac.", symbol: "finder")
+        }
+    }
+
+    func openCurrentInTerminal() {
+        guard mode == .live, let url = liveURL else {
+            showToast("Terminal is available in Live Mac.", symbol: "terminal.fill")
+            return
+        }
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+        p.arguments = ["-a", "Terminal", url.path]
+        try? p.run()
+    }
+
+    func computeHash(for item: FileItem) {
+        guard !hashingIDs.contains(item.id) else { return }
+        hashingIDs.insert(item.id)
+        Task { [weak self] in
+            let hash: String
+            if let url = item.url {
+                hash = await Task.detached { FileSystemService.sha256(of: url) ?? "unavailable" }.value
+            } else {
+                hash = SHA256.hash(data: Data(item.id.utf8)).map { String(format: "%02x", $0) }.joined()
+            }
+            guard let self else { return }
+            self.hashingIDs.remove(item.id)
+            self.inspectorHashes[item.id] = hash
+        }
+    }
+
+    func updateTags(for item: FileItem, add: String? = nil, remove: String? = nil) {
+        var tags = item.tags
+        if let add, !add.isEmpty, !tags.contains(add) { tags.append(add) }
+        if let remove { tags.removeAll { $0 == remove } }
+        if mode == .demo {
+            if let nodeID = item.demoNodeID, let root = demoRoots[currentLocation], let node = DemoTree.find(nodeID, in: root) {
+                node.tags = tags
+                loadCurrent()
+            }
+        } else if let url = item.url {
+            do {
+                try (url as NSURL).setResourceValue(tags, forKey: .tagNamesKey)
+                loadCurrent()
+            } catch {
+                showToast("Couldn’t update tags.", symbol: "exclamationmark.triangle.fill")
+            }
+        }
+    }
+
+    // MARK: Quick Look / sheets / palette
+
+    func showQuickLookForSelection() {
+        if let existing = quickLook {
+            quickLook = nil
+            _ = existing
+            return
+        }
+        guard let item = selectedItems.first ?? orderedItems.first else { return }
+        quickLook = QuickLookPayload(item: item)
+        if selection.isEmpty {
+            selection = [item.id]
+            lastSelectedID = item.id
+        }
+    }
+
+    func closeTopOverlay() -> Bool {
+        if quickLook != nil { quickLook = nil; return true }
+        if showCommandPalette { showCommandPalette = false; return true }
+        if activeSheet != nil { activeSheet = nil; return true }
+        if isSearchActive && searchText.isEmpty { isSearchActive = false; return true }
+        if isSearchActive { closeSearch(); return true }
+        if !selection.isEmpty { clearSelection(); return true }
+        return false
+    }
+
+    func openAppSupportFolder() {
+        let fm = FileManager.default
+        if let url = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
+            let dir = url.appendingPathComponent("UltraFinder", isDirectory: true)
+            try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            NSWorkspace.shared.open(dir)
+        }
+    }
+}

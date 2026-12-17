@@ -1,0 +1,653 @@
+import SwiftUI
+import AppKit
+
+// MARK: - App entry point
+
+@main
+struct UltraFinderApp: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
+
+    var body: some Scene {
+        Settings {
+            SettingsSheet()
+                .environmentObject(AppState.shared)
+                .padding(8)
+        }
+    }
+}
+
+// MARK: - Chrome (sidebar + main pane), edge to edge
+
+struct ChromeView: View {
+    @EnvironmentObject private var state: AppState
+    var width: CGFloat = Theme.defaultWindowSize.width
+    var height: CGFloat = Theme.defaultWindowSize.height
+
+    var body: some View {
+        let sidebarW = min(Theme.sidebarWidth(for: width), max(Theme.sidebarMinWidth, width - 360))
+        let paneW = max(320, width - sidebarW)
+        ZStack(alignment: .topLeading) {
+            HStack(spacing: 0) {
+                SidebarView(width: sidebarW, height: height)
+                    .frame(width: sidebarW, height: height)
+                MainPaneView(paneWidth: paneW, paneHeight: height)
+                    .frame(width: paneW, height: height)
+            }
+            .frame(width: width, height: height, alignment: .topLeading)
+
+            // Window-wide overlays: Quick Look, command palette and sheets
+            // float above both the sidebar and the main pane.
+            if let payload = state.quickLook {
+                QuickLookOverlay(payload: payload)
+                    .frame(width: width, height: height)
+                    .zIndex(30)
+                    .transition(.opacity)
+            }
+            if state.showCommandPalette {
+                CommandPaletteOverlay()
+                    .frame(width: width, height: height)
+                    .zIndex(31)
+                    .transition(.opacity)
+            }
+            if state.activeSheet != nil {
+                SheetOverlay()
+                    .frame(width: width, height: height)
+                    .zIndex(32)
+                    .transition(.opacity)
+            }
+        }
+        .frame(width: width, height: height, alignment: .topLeading)
+        .animation(.easeInOut(duration: 0.18), value: state.activeSheet?.id)
+        .animation(.easeInOut(duration: 0.15), value: state.quickLook?.id)
+        .animation(.easeInOut(duration: 0.15), value: state.showCommandPalette)
+    }
+}
+
+/// Content of the single native UltraFinder window. It fills the window's
+/// content view edge to edge, underneath the transparent title bar, so the
+/// native traffic lights float over the top-left of the sidebar glass.
+struct MainWindowView: View {
+    var body: some View {
+        ZStack {
+            WindowGlass().allowsHitTesting(false)
+            GeometryReader { geo in
+                ChromeView(width: geo.size.width, height: geo.size.height)
+                    .frame(width: geo.size.width, height: geo.size.height, alignment: .topLeading)
+            }
+        }
+        .overlay(alignment: .topLeading) {
+            WindowControls()
+                .padding(.leading, 20)
+                .padding(.top, 16)
+        }
+        .clipShape(RoundedRectangle(cornerRadius: Theme.windowCornerRadius, style: .continuous))
+        .ignoresSafeArea()
+        .preferredColorScheme(.dark)
+    }
+}
+
+// MARK: - Window
+
+final class UltraWindow: NSWindow {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { true }
+
+
+}
+
+/// Custom window controls keep their inset independent of AppKit's titlebar layout.
+private struct WindowControls: View {
+    @State private var hovering = false
+
+    var body: some View {
+        HStack(spacing: 9) {
+            control(color: Color(hex: 0xff605c), symbol: "xmark", title: "Close") { $0.performClose(nil) }
+            control(color: Color(hex: 0xffbd44), symbol: "minus", title: "Minimize") { $0.miniaturize(nil) }
+            control(color: Color(hex: 0x00ca4e), symbol: "plus", title: "Zoom") { $0.zoom(nil) }
+        }
+        .onHover { hovering = $0 }
+    }
+
+    private func control(color: Color, symbol: String, title: String,
+                         action: @escaping (NSWindow) -> Void) -> some View {
+        Button {
+            if let window = NSApp.keyWindow { action(window) }
+        } label: {
+            ZStack {
+                Circle().fill(color)
+                Circle().strokeBorder(.black.opacity(0.15), lineWidth: 1)
+                if hovering {
+                    Image(systemName: symbol)
+                        .font(.system(size: 8, weight: .heavy))
+                        .foregroundColor(.black.opacity(0.65))
+                }
+            }
+            .frame(width: 14, height: 14)
+            .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(title)
+        .help(title)
+    }
+}
+
+// MARK: - Draggable background areas
+
+struct WindowDragView: NSViewRepresentable {
+    var enabled = true
+
+    func makeNSView(context: Context) -> DragNSView {
+        let view = DragNSView()
+        view.enabled = enabled
+        return view
+    }
+
+    func updateNSView(_ nsView: DragNSView, context: Context) {
+        nsView.enabled = enabled
+    }
+}
+
+final class DragNSView: NSView {
+    var enabled = true
+
+    override func mouseDown(with event: NSEvent) {
+        guard enabled, let window else { return }
+        if event.clickCount == 2 {
+            window.performZoom(nil)
+        } else {
+            window.performDrag(with: event)
+        }
+    }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+}
+
+// MARK: - App delegate
+
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    static var shared: AppDelegate!
+    private(set) var mainWindow: UltraWindow?
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        AppDelegate.shared = self
+        NSApp.setActivationPolicy(.regular)
+        NSApp.mainMenu = MainMenuBuilder.build()
+
+        let args = CommandLine.arguments
+        if args.contains("--selftest") {
+            SelfTest.runAndExit()
+            return
+        }
+
+        KeyHandler.shared.install()
+
+        if args.contains(where: { $0.hasPrefix("--screenshot=") || $0 == "--fresh" }) {
+            prepareLaunchState(args: args)
+        }
+        openMainWindow(args: args)
+        NSApp.activate(ignoringOtherApps: true)
+        scheduleCaptureIfRequested(args: args)
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+
+    func applicationSupportsSecureRestorableState(_ app: NSApplication) -> Bool { true }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag { openMainWindow(args: CommandLine.arguments) }
+        return true
+    }
+
+    func application(_ application: NSApplication, open urls: [URL]) {
+        guard let url = urls.first, url.isFileURL else { return }
+        if let mainWindow {
+            mainWindow.makeKeyAndOrderFront(nil)
+        } else {
+            openMainWindow()
+        }
+        let state = AppState.shared
+        if state.mode != .live { state.setMode(.live) }
+        var isDir: ObjCBool = false
+        if FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) {
+            if isDir.boolValue {
+                state.openLiveFolder(url)
+            } else {
+                state.openLiveFolder(url.deletingLastPathComponent())
+                state.selectByName(url.lastPathComponent)
+            }
+        }
+    }
+
+    // MARK: Launch state
+
+    /// Makes `--screenshot` / `--fresh` launches (and their `--view=`,
+    /// `--select=`, … companions) start from a predictable demo library rather
+    /// than whatever was persisted from the last interactive session.
+    private func prepareLaunchState(args: [String]) {
+        let s = AppState.shared
+        let custom = args.contains("--live") || args.contains(where: { $0.hasPrefix("--open-demo=") })
+        if !custom && (s.mode != .demo || s.currentLocation != .downloads || s.demoFolderID != nil) {
+            s.mode = .demo
+            s.currentLocation = .downloads
+            s.demoFolderID = nil
+            s.liveURL = nil
+            s.clearSearchState()
+            s.loadCurrent()
+        }
+        if !args.contains(where: { $0.hasPrefix("--select=") || $0.hasPrefix("--search=") }) {
+            s.selection = []
+            s.lastSelectedID = nil
+        }
+    }
+
+    // MARK: Main window
+
+    private func requestedWindowSize(args: [String]) -> NSSize? {
+        guard let raw = args.first(where: { $0.hasPrefix("--size=") }) else { return nil }
+        let parts = raw.dropFirst("--size=".count).lowercased().split(separator: "x")
+        guard parts.count == 2, let w = Double(parts[0]), let h = Double(parts[1]), w > 0, h > 0 else { return nil }
+        return NSSize(width: max(Theme.minWindowSize.width, w), height: max(Theme.minWindowSize.height, h))
+    }
+
+    func openMainWindow(args: [String] = CommandLine.arguments) {
+        if let existing = mainWindow {
+            existing.makeKeyAndOrderFront(nil)
+            return
+        }
+        let requested = requestedWindowSize(args: args)
+        let size = requested ?? NSSize(width: Theme.defaultWindowSize.width, height: Theme.defaultWindowSize.height)
+        let window = UltraWindow(contentRect: NSRect(origin: .zero, size: size),
+                                 styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+                                 backing: .buffered, defer: false)
+        window.title = "UltraFinder"
+        window.titleVisibility = .hidden
+        window.titlebarAppearsTransparent = true
+        window.isMovableByWindowBackground = false
+        // Allow the behind-window visual effect to show through the glass.
+        window.backgroundColor = .clear
+        window.isOpaque = false
+        window.hasShadow = true
+        window.minSize = Theme.minWindowSize
+        window.collectionBehavior = [.fullScreenPrimary]
+        window.isRestorable = false
+        window.appearance = NSAppearance(named: .darkAqua)
+        if #available(macOS 11.0, *) { window.titlebarSeparatorStyle = .none }
+        // Keep the native traffic lights — the content is laid out around them.
+
+        let hosting = NSHostingView(rootView: MainWindowView().environmentObject(AppState.shared))
+        hosting.autoresizingMask = [.width, .height]
+        window.contentView = hosting
+
+        fitAndCenter(window, size: size)
+        window.makeKeyAndOrderFront(nil)
+        for type: NSWindow.ButtonType in [.closeButton, .miniaturizeButton, .zoomButton] {
+            window.standardWindowButton(type)?.isHidden = true
+        }
+        mainWindow = window
+    }
+
+    private func fitAndCenter(_ window: NSWindow, size: NSSize) {
+        guard let screen = NSScreen.main ?? NSScreen.screens.first else {
+            window.center()
+            return
+        }
+        let visible = screen.visibleFrame
+        let w = min(size.width, visible.width)
+        let h = min(size.height, visible.height)
+        let x = visible.midX - w / 2
+        let y = visible.midY - h / 2
+        window.setFrame(NSRect(x: x.rounded(), y: y.rounded(), width: w, height: h), display: true)
+    }
+
+    // MARK: Screenshot helper (screencapture -l)
+
+    private func scheduleCaptureIfRequested(args: [String]) {
+        guard let raw = args.first(where: { $0.hasPrefix("--screenshot=") }) else { return }
+        let path = String(raw.dropFirst("--screenshot=".count))
+        let delay: Double = args.first(where: { $0.hasPrefix("--delay=") })
+            .flatMap { Double($0.dropFirst("--delay=".count)) } ?? 1.2
+        let quitAfter = args.contains("--quit-after-screenshot")
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: UInt64(max(0.1, delay) * 1_000_000_000))
+            let window: NSWindow? = self.mainWindow
+            if let window, window.windowNumber > 0 {
+                let p = Process()
+                p.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
+                p.arguments = ["-x", "-o", "-l\(window.windowNumber)", path]
+                do {
+                    try p.run()
+                    p.waitUntilExit()
+                    FileHandle.standardError.write(Data("capture exit=\(p.terminationStatus) -> \(path)\n".utf8))
+                } catch {
+                    FileHandle.standardError.write(Data("capture error: \(error)\n".utf8))
+                }
+            }
+            if quitAfter {
+                try? await Task.sleep(nanoseconds: 250_000_000)
+                NSApp.terminate(nil)
+            }
+        }
+    }
+}
+
+// MARK: - Menu bar
+
+@MainActor
+final class MenuTarget: NSObject {
+    static let shared = MenuTarget()
+
+    private var state: AppState { AppState.shared }
+
+    private func withTextEditor(_ action: (NSTextView) -> Void) -> Bool {
+        if let text = NSApp.keyWindow?.firstResponder as? NSTextView {
+            action(text)
+            return true
+        }
+        return false
+    }
+
+    @objc func openSettings(_ sender: Any?) { state.activeSheet = .settings }
+    @objc func openShortcuts(_ sender: Any?) { state.activeSheet = .shortcuts }
+    @objc func newFolder(_ sender: Any?) { state.beginNewFolder() }
+    @objc func openSelected(_ sender: Any?) { state.openSelected() }
+    @objc func quickLook(_ sender: Any?) { state.showQuickLookForSelection() }
+    @objc func goToFolder(_ sender: Any?) { state.activeSheet = .goToFolder }
+    @objc func trashSelected(_ sender: Any?) { state.trashSelected() }
+    @objc func duplicateSelected(_ sender: Any?) { state.duplicateSelected() }
+    @objc func compressSelected(_ sender: Any?) { state.compressSelected() }
+    @objc func copySelected(_ sender: Any?) { if !withTextEditor({ $0.copy(nil) }) { state.copySelected() } }
+    @objc func cutSelected(_ sender: Any?) { if !withTextEditor({ $0.cut(nil) }) { state.cutSelected() } }
+    @objc func pasteItems(_ sender: Any?) { if !withTextEditor({ $0.paste(nil) }) { state.paste() } }
+    @objc func selectAll(_ sender: Any?) { if !withTextEditor({ $0.selectAll(nil) }) { state.selectAll() } }
+    @objc func goBack(_ sender: Any?) { state.goBack() }
+    @objc func goForward(_ sender: Any?) { state.goForward() }
+    @objc func goUp(_ sender: Any?) { state.goUp() }
+    @objc func setGrid(_ sender: Any?) { state.setViewMode(.grid) }
+    @objc func setList(_ sender: Any?) { state.setViewMode(.list) }
+    @objc func setColumns(_ sender: Any?) { state.setViewMode(.columns) }
+    @objc func setGallery(_ sender: Any?) { state.setViewMode(.gallery) }
+    @objc func toggleInspector(_ sender: Any?) { state.toggleInspector() }
+    @objc func toggleHidden(_ sender: Any?) { state.setShowHiddenFiles(!state.showHiddenFiles) }
+    @objc func toggleStatusBar(_ sender: Any?) { state.showStatusBar.toggle() }
+    @objc func toggleMode(_ sender: Any?) { state.setMode(state.mode == .demo ? .live : .demo) }
+    @objc func refresh(_ sender: Any?) { state.refresh() }
+    @objc func openTerminal(_ sender: Any?) { state.openCurrentInTerminal() }
+    @objc func openAppSupport(_ sender: Any?) { state.openAppSupportFolder() }
+
+    @objc func sortByName(_ sender: Any?) { state.setSort(field: .name) }
+    @objc func sortByDate(_ sender: Any?) { state.setSort(field: .dateModified) }
+    @objc func sortBySize(_ sender: Any?) { state.setSort(field: .size) }
+    @objc func sortByKind(_ sender: Any?) { state.setSort(field: .kind) }
+
+    @objc func goLocation(_ sender: Any?) {
+        guard let item = sender as? NSMenuItem, let raw = item.representedObject as? String,
+              let location = SidebarLocation(rawValue: raw) else { return }
+        state.selectLocation(location)
+    }
+
+    @objc func search(_ sender: Any?) {
+        if state.isSearchActive { state.closeSearch() } else { state.beginSearch() }
+    }
+
+    @objc func deepSearch(_ sender: Any?) {
+        state.setSearchScope(.deep)
+        state.beginSearch()
+    }
+}
+
+@MainActor
+enum MainMenuBuilder {
+    static func build() -> NSMenu {
+        let main = NSMenu()
+        let target = MenuTarget.shared
+
+        func addMenu(_ title: String) -> NSMenu {
+            let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+            let menu = NSMenu(title: title)
+            item.submenu = menu
+            main.addItem(item)
+            return menu
+        }
+
+        func add(_ menu: NSMenu, _ title: String, _ action: Selector?, _ key: String = "",
+                 _ mods: NSEvent.ModifierFlags = [.command], target: AnyObject? = nil) -> NSMenuItem {
+            let item = NSMenuItem(title: title, action: action, keyEquivalent: key)
+            item.keyEquivalentModifierMask = key.isEmpty ? [] : mods
+            item.target = action == nil ? nil : (target ?? MenuTarget.shared)
+            menu.addItem(item)
+            return item
+        }
+
+        // App menu
+        let app = NSMenu()
+        let appItem = NSMenuItem()
+        appItem.submenu = app
+        main.addItem(appItem)
+        app.addItem(withTitle: "About UltraFinder", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        app.addItem(.separator())
+        app.addItem(withTitle: "Settings…", action: #selector(MenuTarget.openSettings(_:)), keyEquivalent: ",").target = target
+        app.addItem(.separator())
+        app.addItem(withTitle: "Hide UltraFinder", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        let hideOthers = app.addItem(withTitle: "Hide Others", action: #selector(NSApplication.hideOtherApplications(_:)), keyEquivalent: "h")
+        hideOthers.keyEquivalentModifierMask = [.command, .option]
+        app.addItem(withTitle: "Show All", action: #selector(NSApplication.unhideAllApplications(_:)), keyEquivalent: "")
+        app.addItem(.separator())
+        app.addItem(withTitle: "Quit UltraFinder", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+
+        // File
+        let file = addMenu("File")
+        add(file, "New Folder", #selector(MenuTarget.newFolder(_:)), "n", [.command, .shift])
+        add(file, "Open", #selector(MenuTarget.openSelected(_:)), "o")
+        add(file, "Quick Look", #selector(MenuTarget.quickLook(_:)), "y", [.command])
+        add(file, "Go to Folder…", #selector(MenuTarget.goToFolder(_:)), "g", [.command, .shift])
+        file.addItem(.separator())
+        add(file, "Duplicate", #selector(MenuTarget.duplicateSelected(_:)), "d")
+        add(file, "Compress", #selector(MenuTarget.compressSelected(_:)), "z", [.command, .control])
+        file.addItem(.separator())
+        add(file, "Move to Trash", #selector(MenuTarget.trashSelected(_:)), "\u{8}", [.command])
+        file.addItem(.separator())
+        let closeItem = add(file, "Close Window", #selector(NSWindow.performClose(_:)), "w")
+        closeItem.target = nil
+
+        // Edit
+        let edit = addMenu("Edit")
+        add(edit, "Copy", #selector(MenuTarget.copySelected(_:)), "c")
+        add(edit, "Cut", #selector(MenuTarget.cutSelected(_:)), "x")
+        add(edit, "Paste", #selector(MenuTarget.pasteItems(_:)), "v")
+        add(edit, "Select All", #selector(MenuTarget.selectAll(_:)), "a")
+        edit.addItem(.separator())
+        add(edit, "Find", #selector(MenuTarget.search(_:)), "f")
+        add(edit, "Find in All Subfolders", #selector(MenuTarget.deepSearch(_:)), "f", [.command, .shift])
+
+        // View
+        let view = addMenu("View")
+        add(view, "as Icons", #selector(MenuTarget.setGrid(_:)), "1")
+        add(view, "as List", #selector(MenuTarget.setList(_:)), "2")
+        add(view, "as Columns", #selector(MenuTarget.setColumns(_:)), "3")
+        add(view, "as Gallery", #selector(MenuTarget.setGallery(_:)), "4")
+        view.addItem(.separator())
+        add(view, "Show Inspector", #selector(MenuTarget.toggleInspector(_:)), "i")
+        add(view, "Show Hidden Files", #selector(MenuTarget.toggleHidden(_:)), ".", [.command, .shift])
+        add(view, "Show Status Bar", #selector(MenuTarget.toggleStatusBar(_:)), "/", [.command, .shift])
+        view.addItem(.separator())
+        let sort = NSMenuItem(title: "Sort By", action: nil, keyEquivalent: "")
+        let sortMenu = NSMenu(title: "Sort By")
+        sort.submenu = sortMenu
+        view.addItem(sort)
+        add(sortMenu, "Name", #selector(MenuTarget.sortByName(_:)))
+        add(sortMenu, "Date Modified", #selector(MenuTarget.sortByDate(_:)))
+        add(sortMenu, "Size", #selector(MenuTarget.sortBySize(_:)))
+        add(sortMenu, "Kind", #selector(MenuTarget.sortByKind(_:)))
+        view.addItem(.separator())
+        add(view, "Refresh", #selector(MenuTarget.refresh(_:)), "r")
+
+        // Go
+        let go = addMenu("Go")
+        add(go, "Back", #selector(MenuTarget.goBack(_:)), "[")
+        add(go, "Forward", #selector(MenuTarget.goForward(_:)), "]")
+        add(go, "Enclosing Folder", #selector(MenuTarget.goUp(_:)), String(UnicodeScalar(NSUpArrowFunctionKey)!), [.command])
+        go.addItem(.separator())
+        for loc in SidebarLocation.allCases {
+            let title = loc.title(mode: AppState.shared.mode, homeName: AppState.shared.homeDisplayName)
+            let item = add(go, title, #selector(MenuTarget.goLocation(_:)), "")
+            item.representedObject = loc.rawValue
+        }
+
+        // Workspace
+        let workspace = addMenu("Workspace")
+        add(workspace, "Toggle Demo / Live Mac", #selector(MenuTarget.toggleMode(_:)), "l", [.command, .shift])
+        add(workspace, "Open in Terminal", #selector(MenuTarget.openTerminal(_:)), "t", [.command, .shift])
+        workspace.addItem(.separator())
+        add(workspace, "Open App Support Folder", #selector(MenuTarget.openAppSupport(_:)), "")
+
+        // Window
+        let window = addMenu("Window")
+        let minimizeItem = add(window, "Minimize", #selector(NSWindow.performMiniaturize(_:)), "m")
+        minimizeItem.target = nil
+        let zoomItem = add(window, "Zoom", #selector(NSWindow.performZoom(_:)), "")
+        zoomItem.target = nil
+        window.addItem(.separator())
+        window.addItem(withTitle: "Bring All to Front", action: #selector(NSApplication.arrangeInFront(_:)), keyEquivalent: "")
+        NSApp.windowsMenu = window
+
+        // Help
+        let help = addMenu("Help")
+        add(help, "Keyboard Shortcuts", #selector(MenuTarget.openShortcuts(_:)), "/")
+        add(help, "UltraFinder Help", #selector(MenuTarget.openShortcuts(_:)), "?")
+
+        return main
+    }
+}
+
+// MARK: - Keyboard handling (local monitor)
+
+@MainActor
+final class KeyHandler {
+    static let shared = KeyHandler()
+    private var monitor: Any?
+
+    func install() {
+        guard monitor == nil else { return }
+        monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self else { return event }
+            let consumed = MainActor.assumeIsolated { self.handle(event) }
+            return consumed ? nil : event
+        }
+    }
+
+    func handle(_ event: NSEvent) -> Bool {
+        let state = AppState.shared
+        let flags = event.modifierFlags.intersection([.command, .shift, .option, .control])
+        let key = event.charactersIgnoringModifiers?.lowercased() ?? ""
+        let keyCode = event.keyCode
+        let editingText = NSApp.keyWindow?.firstResponder is NSTextView
+
+        // Escape always closes the top-most overlay / sheet first.
+        if keyCode == 53 {
+            if state.quickLook != nil { state.quickLook = nil; return true }
+            if state.activeSheet != nil { state.activeSheet = nil; return true }
+            if state.showCommandPalette { state.showCommandPalette = false; return true }
+            if !editingText {
+                if state.isSearchActive { state.closeSearch(); return true }
+                if !state.selection.isEmpty { state.clearSelection(); return true }
+            }
+            return false
+        }
+
+        // Let text editors handle their own keys (sheets, palette, search field).
+        if editingText { return false }
+        if state.activeSheet != nil { return false }
+
+        // Quick Look is modal: arrows flip through items, Space closes.
+        if state.quickLook != nil {
+            switch keyCode {
+            case 124: state.stepQuickLook(1); return true
+            case 123: state.stepQuickLook(-1); return true
+            case 49: state.quickLook = nil; return true
+            default: return false
+            }
+        }
+        if state.showCommandPalette { return false }
+
+        // Plain keys
+        if flags.isEmpty {
+            switch keyCode {
+            case 49: // Space
+                if let item = state.selectedItems.first {
+                    state.quickLook = QuickLookPayload(item: item)
+                } else {
+                    state.showToast("Select an item to preview with Quick Look.", symbol: "eye")
+                }
+                return true
+            case 36, 76: // Return / Enter
+                if state.selectedItems.count == 1, let item = state.selectedItems.first, !state.currentLocation.isVirtual {
+                    state.activeSheet = .rename(item)
+                    return true
+                }
+                return false
+            case 123: state.moveSelection(.left); return true
+            case 124: state.moveSelection(.right); return true
+            case 125: state.moveSelection(.down); return true
+            case 126: state.moveSelection(.up); return true
+            default: return false
+            }
+        }
+
+        // Command + Shift combos
+        if flags == [.command, .shift] {
+            switch key {
+            case "n": state.beginNewFolder(); return true
+            case "f": state.setSearchScope(.deep); state.beginSearch(); return true
+            case "g": state.activeSheet = .goToFolder; return true
+            case "l": state.setMode(state.mode == .demo ? .live : .demo); return true
+            case "t": state.openCurrentInTerminal(); return true
+            case ".": state.setShowHiddenFiles(!state.showHiddenFiles); return true
+            case "/": state.showStatusBar.toggle(); return true
+            default: return false
+            }
+        }
+        if flags == [.command, .option] {
+            if key == "c" {
+                if let item = state.selectedItems.first { state.copyPath(of: item) }
+                return true
+            }
+            return false
+        }
+        if flags == [.command, .control] {
+            if key == "z" { state.compressSelected(); return true }
+            return false
+        }
+
+        // Command combos
+        if flags == .command {
+            switch keyCode {
+            case 126: state.goUp(); return true
+            case 51, 117: state.trashSelected(); return true
+            default: break
+            }
+            switch key {
+            case "f": state.beginSearch(); return true
+            case "k": state.showCommandPalette.toggle(); return true
+            case "i": state.toggleInspector(); return true
+            case "o": state.openSelected(); return true
+            case "d": state.duplicateSelected(); return true
+            case "c": state.copySelected(); return true
+            case "x": state.cutSelected(); return true
+            case "v": state.paste(); return true
+            case "a": state.selectAll(); return true
+            case "r": state.refresh(); return true
+            case "1": state.setViewMode(.grid); return true
+            case "2": state.setViewMode(.list); return true
+            case "3": state.setViewMode(.columns); return true
+            case "4": state.setViewMode(.gallery); return true
+            case "[": state.goBack(); return true
+            case "]": state.goForward(); return true
+            case ",": state.activeSheet = .settings; return true
+            case "/": state.activeSheet = .shortcuts; return true
+            default: return false
+            }
+        }
+        return false
+    }
+}
