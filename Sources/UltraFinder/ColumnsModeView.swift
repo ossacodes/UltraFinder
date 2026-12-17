@@ -90,7 +90,7 @@ struct ColumnsModeView: View {
 
     private func column(_ items: [FileItem], index: Int) -> some View {
         let selectedID = index < chain.count ? chain[index].id : nil
-        return ScrollView(.vertical, showsIndicators: false) {
+        return ScrollView(.vertical, showsIndicators: true) {
             LazyVStack(spacing: 2) {
                 if items.isEmpty {
                     Text("No items")
@@ -110,7 +110,8 @@ struct ColumnsModeView: View {
             .padding(.bottom, 70)
             .frame(minHeight: 760, alignment: .topLeading)
             .frame(maxWidth: .infinity, alignment: .topLeading)
-            .background {
+            .background(VisibleScroller().frame(width: 0, height: 0).allowsHitTesting(false))
+                .background {
                 Color.clear.contentShape(Rectangle())
                     .onTapGesture {
                         chain = []

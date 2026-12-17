@@ -10,14 +10,14 @@ struct GridModeView: View {
     private let cellWidth: CGFloat = Theme.gridCellWidth
     private let cellHeight: CGFloat = Theme.gridCellHeight
 
-    private var columns: Int { Theme.gridColumns(for: paneWidth) }
-    private var pitch: CGFloat { Theme.gridPitch(for: paneWidth) }
-    private var startX: CGFloat { Theme.gridStartX(for: paneWidth) }
+    private var columns: Int { Theme.gridColumns(for: paneWidth - 16) }
+    private var pitch: CGFloat { Theme.gridPitch(for: paneWidth - 16) }
+    private var startX: CGFloat { Theme.gridStartX(for: paneWidth - 16) }
 
     var body: some View {
         GeometryReader { geometry in
         ScrollViewReader { proxy in
-            ScrollView(.vertical, showsIndicators: false) {
+            ScrollView(.vertical, showsIndicators: true) {
                 LazyVStack(alignment: .leading, spacing: 0) {
                     ForEach(state.groupedSections) { section in
                         Section {
@@ -32,10 +32,11 @@ struct GridModeView: View {
                         }
                     }
                 }
-                .frame(width: paneWidth, alignment: .topLeading)
+                .frame(width: max(0, paneWidth - 16), alignment: .topLeading)
                 .padding(.top, 2)
                 .padding(.bottom, 70)
                 .frame(minHeight: geometry.size.height, alignment: .topLeading)
+                .background(VisibleScroller().frame(width: 0, height: 0).allowsHitTesting(false))
                 .background {
                     Color.clear.contentShape(Rectangle())
                         .onTapGesture { state.clearSelection() }

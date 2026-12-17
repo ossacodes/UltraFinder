@@ -74,7 +74,7 @@ struct ListModeView: View {
             header
             GeometryReader { geometry in
             ScrollViewReader { proxy in
-                ScrollView(.vertical, showsIndicators: false) {
+                ScrollView(.vertical, showsIndicators: true) {
                     LazyVStack(spacing: 0) {
                         let items = state.flatSortedItems
                         ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
@@ -95,7 +95,8 @@ struct ListModeView: View {
                     .padding(.top, 4)
                     .padding(.bottom, 80)
                     .frame(minHeight: geometry.size.height, alignment: .topLeading)
-                    .background {
+                    .background(VisibleScroller().frame(width: 0, height: 0).allowsHitTesting(false))
+                .background {
                         Color.clear.contentShape(Rectangle())
                             .onTapGesture { state.clearSelection() }
                     }

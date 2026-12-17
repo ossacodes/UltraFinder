@@ -1,6 +1,7 @@
 import SwiftUI
 import AppKit
 import ImageIO
+import QuickLookThumbnailing
 
 // MARK: - Sidebar icons (hand-drawn to match the reference set)
 
@@ -576,6 +577,8 @@ struct ItemVisual: View {
             FolderIconView(width: folderWidth, height: folderWidth * 102 / 124)
         } else if item.kind == .image, let url = item.url {
             ThumbnailView(url: url, side: glyphSize)
+        } else if item.kind == .video, let url = item.url {
+            VideoThumbnailView(url: url, modifiedAt: item.modifiedAt, side: glyphSize)
         } else {
             FileGlyph(kind: item.kind, size: glyphSize)
         }
@@ -597,6 +600,9 @@ struct ItemMiniIcon: View {
             FolderIconView(width: size, height: size * 102 / 124).shadow(color: .black.opacity(0.25), radius: 2, y: 1.5)
         } else if item.kind == .image, let url = item.url {
             ThumbnailView(url: url, side: size * 0.84, corner: size * 0.18)
+                .frame(width: size, height: size)
+        } else if item.kind == .video, let url = item.url {
+            VideoThumbnailView(url: url, modifiedAt: item.modifiedAt, side: size * 0.84)
                 .frame(width: size, height: size)
         } else {
             FileGlyph(kind: item.kind, size: size * 0.86)
@@ -665,6 +671,51 @@ private struct InstalledAppIcon: View {
 }
 
 // MARK: - Image thumbnails
+
+private struct VideoThumbnailView: View {
+    let url: URL
+    let modifiedAt: Date
+    let side: CGFloat
+    @State private var image: NSImage?
+
+    private var cacheKey: String {
+        "video:\(url.path)#\(modifiedAt.timeIntervalSince1970)#\(Int(side))"
+    }
+
+    var body: some View {
+        Group {
+            if let image {
+                Image(nsImage: image)
+                    .resizable()
+                    .aspectRatio(contentMode: .fill)
+                    .frame(width: side, height: side)
+                    .clipShape(RoundedRectangle(cornerRadius: side * 0.16))
+            } else {
+                FileGlyph(kind: .video, size: side)
+            }
+        }
+        .frame(width: side, height: side)
+        .task(id: cacheKey) {
+            image = nil
+            if let cached = ThumbnailCache.shared.image(for: cacheKey) {
+                image = cached
+                return
+            }
+            let request = QLThumbnailGenerator.Request(
+                fileAt: url, size: CGSize(width: max(side, 64), height: max(side, 64)),
+                scale: 2, representationTypes: .thumbnail
+            )
+            do {
+                let thumbnail = try await QLThumbnailGenerator.shared.generateBestRepresentation(for: request)
+                guard !Task.isCancelled else { return }
+                ThumbnailCache.shared.store(thumbnail.nsImage, for: cacheKey)
+                image = thumbnail.nsImage
+            } catch {
+                // Keep the video icon for unsupported or unavailable files.
+            }
+        }
+    }
+}
 
 final class ThumbnailCache {
     static let shared = ThumbnailCache()
