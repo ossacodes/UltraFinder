@@ -73,8 +73,8 @@ enum FileSystemService {
         let contentType = values?.contentType
         let kind = detectKind(url: url, ext: ext, isDir: isDir, isPackage: isPackage, isApp: isApp, contentType: contentType)
         let size = Int64(values?.fileSize ?? 0)
-        let created = values?.creationDate ?? Date()
-        let modified = values?.contentModificationDate ?? Date()
+        let created = values?.creationDate ?? .distantPast
+        let modified = values?.contentModificationDate ?? .distantPast
         let tags = values?.tagNames ?? []
         let name = url.lastPathComponent
         var childCount: Int? = nil
@@ -201,6 +201,26 @@ enum FileSystemService {
         var resulting: NSURL?
         try FileManager.default.trashItem(at: url, resultingItemURL: &resulting)
         return (resulting as URL?) ?? url
+    }
+
+    static func isSameDropFolder(_ source: URL, destination: URL) -> Bool {
+        let parent = source.deletingLastPathComponent().standardizedFileURL.resolvingSymlinksInPath()
+        let target = destination.standardizedFileURL.resolvingSymlinksInPath()
+        return parent.path == target.path
+    }
+
+    /// Returns false for a drop back into the source folder, before any
+    /// collision naming or filesystem mutation can occur.
+    static func performDrop(_ source: URL, into destination: URL, move: Bool) throws -> Bool {
+        if isSameDropFolder(source, destination: destination) { return false }
+        let src = source.standardizedFileURL.resolvingSymlinksInPath().path
+        let dest = destination.standardizedFileURL.resolvingSymlinksInPath().path
+        guard dest != src, !dest.hasPrefix(src + "/") else {
+            throw FileSystemError.generic("An item cannot be dropped inside itself.")
+        }
+        if move { _ = try moveItem(source, into: destination) }
+        else { _ = try copyItem(source, into: destination) }
+        return true
     }
 
     static func copyItem(_ url: URL, into directory: URL) throws -> URL {

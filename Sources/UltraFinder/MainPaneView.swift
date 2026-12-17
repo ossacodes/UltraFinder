@@ -26,6 +26,7 @@ struct MainPaneView: View {
             // the status bar takes layout space instead of overlaying rows)
             content
                 .frame(width: contentWidth, height: max(80, paneHeight - Theme.headerHeight - (state.showStatusBar ? Theme.statusBarHeight : 0)), alignment: .topLeading)
+                .modifier(FileDropModifier(destination: state.currentBrowsingURL))
                 .padding(.top, Theme.headerHeight)
                 .clipped()
 

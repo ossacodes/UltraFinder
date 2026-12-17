@@ -184,6 +184,7 @@ struct GridCellView: View, Equatable {
         }
         .frame(width: cellWidth, height: cellHeight, alignment: .top)
         .contentShape(Rectangle())
+        .modifier(FileDragModifier(item: item))
         .onTapGesture(count: 2) {
             state.clearSelection()
             state.selectOnly(item)

@@ -98,6 +98,7 @@ struct GalleryModeView: View {
                             .frame(width: 54, height: 54)
                         }
                         .buttonStyle(.plain)
+                        .modifier(FileDragModifier(item: item))
                         .id(item.id)
                         .help(item.name)
                         .contextMenu { ItemContextMenu(item: item) }

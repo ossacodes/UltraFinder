@@ -172,6 +172,11 @@ enum SelfTest {
         check("Sort change refreshes derived order", s.flatSortedItems.first != nil && s.groupedSections.flatMap(\.items).count == s.filteredItems.count)
         s.setSort(field: .dateModified)
 
+        let dropFolder = URL(fileURLWithPath: "/tmp/ultrafinder-drop-test", isDirectory: true)
+        let dropFile = dropFolder.appendingPathComponent("file.txt")
+        check("Dropping into the original folder is a no-op", FileSystemService.isSameDropFolder(dropFile, destination: dropFolder))
+        check("Dropping into another folder remains allowed", !FileSystemService.isSameDropFolder(dropFile, destination: dropFolder.appendingPathComponent("Other")))
+
         // ── Live filesystem helpers (sandboxed temp directory) ──────────
         print("Live filesystem (temporary sandbox)")
         let fm = FileManager.default
@@ -184,6 +189,34 @@ enum SelfTest {
             check("rename Alpha → Beta", fm.fileExists(atPath: renamed.path) && renamed.lastPathComponent == "Beta")
             let textURL = tmpRoot.appendingPathComponent("hello.txt")
             try "Hello UltraFinder\n".write(to: textURL, atomically: true, encoding: .utf8)
+            // Simulate another app reading the selection before each return.
+            // Use a private pasteboard so the user's clipboard stays intact.
+            let board = NSPasteboard.withUniqueName()
+            defer { board.releaseGlobally() }
+            let selection = [textURL, renamed]
+            for attempt in 1...3 {
+                let items = FileDragSource.draggingItems(for: selection, at: .zero)
+                board.clearContents()
+                let written = board.writeObjects(items.compactMap { $0.item as? NSPasteboardWriting })
+                let reads = (1...2).map { _ in
+                    board.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL]
+                }
+                check("Drag \(attempt) preserves original file and folder URLs across reads",
+                      written && reads.allSatisfy { $0 == selection })
+            }
+            // Exercise the actual drop operation with a serialized file URL
+            // and both directory URL spellings used by drag providers.
+            let receivedURL = URL(dataRepresentation: textURL.dataRepresentation, relativeTo: nil)!
+            let alternateRoot = URL(fileURLWithPath: tmpRoot.path, isDirectory: false)
+            let beforeDrop = try fm.contentsOfDirectory(atPath: tmpRoot.path).sorted()
+            let copiedOnReturn = try FileSystemService.performDrop(receivedURL, into: alternateRoot, move: false)
+            let movedOnReturn = try FileSystemService.performDrop(receivedURL, into: tmpRoot, move: true)
+            let afterDrop = try fm.contentsOfDirectory(atPath: tmpRoot.path).sorted()
+            check("Returning a dragged file never copies or moves it", !copiedOnReturn && !movedOnReturn)
+            check("Returning a dragged file leaves directory contents unchanged", beforeDrop == afterDrop)
+            let folderDrop = try FileSystemService.performDrop(renamed, into: alternateRoot, move: false)
+            let afterFolderDrop = try fm.contentsOfDirectory(atPath: tmpRoot.path).sorted()
+            check("Returning a dragged folder does not duplicate it", !folderDrop && afterFolderDrop == beforeDrop)
             let dup = try FileSystemService.duplicate(textURL)
             check("duplicate creates 'hello copy.txt'", dup.lastPathComponent == "hello copy.txt")
             let listed = try FileSystemService.list(directory: tmpRoot, includeHidden: false)

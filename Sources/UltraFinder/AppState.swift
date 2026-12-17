@@ -69,6 +69,9 @@ final class AppState: ObservableObject {
 
     // MARK: Private
     let homeURL: URL = FileManager.default.homeDirectoryForCurrentUser
+    let fileDragSource = FileDragSource()
+    private let liveMonitor = LiveFolderMonitor()
+    private var liveRefreshTask: Task<Void, Never>?
     private var loadGeneration = 0
     private var toastTask: Task<Void, Never>?
     private let defaults = UserDefaults.standard
@@ -104,6 +107,10 @@ final class AppState: ObservableObject {
 
         bootstrapNavigation()
 
+        if let path = argValue("--open-live=") {
+            if mode != .live { setMode(.live) }
+            openLiveFolder(URL(fileURLWithPath: path, isDirectory: true))
+        }
         if let folder = argValue("--open-demo=") { openDemoFolder(named: folder, recordHistory: true) }
         if let name = argValue("--select=") { pendingSelectName = name; selectByName(name) }
         if let text = argValue("--search=") {
@@ -374,6 +381,9 @@ final class AppState: ObservableObject {
     // MARK: Loading
 
     func loadCurrent() {
+        liveMonitor.stop()
+        liveRefreshTask?.cancel()
+        liveRefreshTask = nil
         loadGeneration += 1
         let generation = loadGeneration
         loadError = nil
@@ -442,6 +452,9 @@ final class AppState: ObservableObject {
                     self.refreshDerived()
                     if let name = self.pendingSelectName { self.pendingSelectName = nil; self.selectByName(name) }
                     if self.isDeepSearchResult { self.runDeepSearch() }
+                    self.liveMonitor.start(url: url) { [weak self] in
+                        self?.scheduleLiveRefresh(url: url, generation: gen)
+                    }
                 case .failure(let error):
                     self.items = []
                     self.refreshDerived()
@@ -456,6 +469,37 @@ final class AppState: ObservableObject {
                 }
             }
         }
+    }
+
+    private func scheduleLiveRefresh(url: URL, generation: Int) {
+        guard mode == .live, liveURL == url, loadGeneration == generation,
+              !isLoading, liveRefreshTask == nil else { return }
+        let includeHidden = showHiddenFiles
+        liveRefreshTask = Task { [weak self] in
+            // Coalesce bursts from Finder and file copy operations.
+            do { try await Task.sleep(nanoseconds: 200_000_000) }
+            catch { return }
+            let result = await Task.detached(priority: .utility) {
+                Result { try FileSystemService.list(directory: url, includeHidden: includeHidden) }
+            }.value
+            guard let self, !Task.isCancelled, self.mode == .live,
+                  self.liveURL == url, self.loadGeneration == generation else { return }
+            self.liveRefreshTask = nil
+            if case .success(let list) = result {
+                // Directory enumeration order can vary between reads.
+                let previous = Dictionary(self.items.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+                let updated = Dictionary(list.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+                guard previous != updated else { return }
+                self.items = list
+                self.pruneSelection()
+                self.refreshDerived()
+            }
+        }
+    }
+
+    func refreshAfterDrop() {
+        guard mode == .live, let url = liveURL else { return }
+        scheduleLiveRefresh(url: url, generation: loadGeneration)
     }
 
     func refresh() {

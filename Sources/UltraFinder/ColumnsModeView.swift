@@ -145,6 +145,7 @@ struct ColumnsModeView: View {
                 .fill(selected ? Theme.accent.opacity(0.86) : (hovered ? Color.white.opacity(0.055) : Color.clear))
         )
         .contentShape(Rectangle())
+        .modifier(FileDragModifier(item: item))
         .onTapGesture(count: 2) {
             state.selectOnly(item)
             chain = []
