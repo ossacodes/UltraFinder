@@ -971,10 +971,10 @@ struct EmptyFolderView: View {
                     .font(.system(size: 36, weight: .light))
                     .foregroundColor(Color.white.opacity(0.55))
             }
-            Text(isSearch ? (query.isEmpty ? "Type to Search" : "No Results for “\(query)”") : "Folder Is Empty")
+            Text(isSearch ? (query.isEmpty ? "No Matching Items" : "No Results for “\(query)”") : "Folder Is Empty")
                 .font(Theme.font(19, .semibold))
                 .foregroundColor(.white.opacity(0.88))
-            Text(isSearch ? "Try a different name, or switch the search scope to Subfolders." : "Drop files here or create a new folder to get started.")
+            Text(isSearch ? "Try a different name, search area, or set of filters." : "Drop files here or create a new folder to get started.")
                 .font(Theme.font(13, .regular))
                 .foregroundColor(Color.white.opacity(0.45))
                 .multilineTextAlignment(.center)

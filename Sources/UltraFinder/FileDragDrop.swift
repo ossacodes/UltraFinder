@@ -60,17 +60,18 @@ extension AppState {
             guard !urls.isEmpty else { return }
             let unique = Array(Set(urls.map(\.standardizedFileURL)))
             let results = await Task.detached(priority: .userInitiated) {
-                var succeeded = 0
+                var changes = [FileMove]()
                 var failed = 0
                 for url in unique {
                     do {
-                        if try FileSystemService.performDrop(url, into: destination, move: move) {
-                            succeeded += 1
+                        if let result = try FileSystemService.transfer(url, into: destination, move: move) {
+                            changes.append(FileMove(from: url, to: result))
                         }
                     } catch { failed += 1 }
                 }
-                return (succeeded, failed)
+                return (changes.count, failed, changes)
             }.value
+            if move { recordMoves(results.2) } else { recordMoves(created: results.2.map(\.to)) }
             if results.1 > 0 {
                 showToast("Dropped \(results.0) items · \(results.1) failed", symbol: "exclamationmark.triangle.fill")
             } else if results.0 > 0 {

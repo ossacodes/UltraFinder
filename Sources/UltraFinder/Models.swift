@@ -119,9 +119,9 @@ enum SortField: String, CaseIterable, Identifiable {
     }
 }
 
-enum SearchScope: String, CaseIterable {
-    case folder, deep
-    var title: String { self == .folder ? "This Folder" : "All Subfolders" }
+enum SearchScope: String, CaseIterable, Codable {
+    case folder, deep, mac
+    var title: String { self == .folder ? "Folder" : self == .deep ? "Subfolders" : "This Mac" }
 }
 
 enum DateBucket: String, CaseIterable, Identifiable {
@@ -144,7 +144,7 @@ enum DateBucket: String, CaseIterable, Identifiable {
 
 // MARK: - File model
 
-enum FileKind: String, CaseIterable {
+enum FileKind: String, CaseIterable, Codable {
     case folder, image, pdf, text, code, audio, video, archive, font, design, application, document, spreadsheet, presentation, other
 
     var label: String {
@@ -222,6 +222,8 @@ struct FileItem: Identifiable, Hashable {
     var isHidden: Bool
     var demoNodeID: UUID?
     var isPackage: Bool = false
+    var lastOpenedAt: Date?
+    var customIcon = false
 
     var isFolder: Bool { kind == .folder }
 
@@ -248,7 +250,7 @@ struct FileItem: Identifiable, Hashable {
         return name
     }
 
-    static func == (lhs: FileItem, rhs: FileItem) -> Bool { lhs.id == rhs.id && lhs.name == rhs.name }
+
     func hash(into hasher: inout Hasher) { hasher.combine(id) }
 }
 

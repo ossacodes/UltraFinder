@@ -216,6 +216,9 @@ struct QuickLookOverlay: View {
                 }
                 .buttonStyle(.plain)
             }
+            if item.url != nil {
+                QuickActionsMenu(items: [item]).fixedSize()
+            }
             headerButton("xmark", help: "Close (Esc)") { state.quickLook = nil }
         }
         .padding(.horizontal, 20)
@@ -259,6 +262,9 @@ struct QuickLookOverlay: View {
 
     @ViewBuilder
     private var previewBody: some View {
+        if let url = item.url, !item.isFolder && item.kind != .application {
+            SystemPreview(url: url).id(url)
+        } else {
         switch item.kind {
         case .folder:
             folderPreview
@@ -282,6 +288,7 @@ struct QuickLookOverlay: View {
             documentPreview
         case .application, .archive, .design, .other:
             genericPreview
+        }
         }
     }
 

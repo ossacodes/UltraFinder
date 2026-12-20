@@ -22,6 +22,8 @@ struct SidebarView: View {
     let width: CGFloat
     let height: CGFloat
     @Namespace private var selectionNS
+    @State private var tagsExpanded = false
+    @State private var volumes: [VolumeInfo] = []
     @State private var hovered: SidebarLocation?
 
     private var pillWidth: CGFloat { max(120, width - Theme.sidebarPillX * 2) }
@@ -38,13 +40,26 @@ struct SidebarView: View {
                 ScrollView(.vertical, showsIndicators: false) {
                     VStack(alignment: .leading, spacing: 0) {
                         sectionTitle("Favourites")
+                        if state.mode == .live {
+                            link("Recents", "clock", selected: state.recents) {
+                                state.openSearch(FolderSearch(name: "Recents", recent: true))
+                            }
+                        }
                         rows(for: SidebarLocation.favourites)
+                        if state.mode == .live {
+                            ForEach(state.pinnedFolderPaths, id: \.self) { path in
+                                pinnedRow(URL(fileURLWithPath: path, isDirectory: true))
+                            }
+                        }
 
                         Color.clear
                             .frame(height: Theme.sidebarSectionGapAfter)
 
                         sectionTitle("Locations")
                         rows(for: SidebarLocation.locations)
+                        if state.mode == .live {
+                            libraryLinks
+                        }
 
                         Color.clear
                             .frame(height: 20)
@@ -70,6 +85,9 @@ struct SidebarView: View {
                 .allowsHitTesting(false)
         }
         .clipped()
+        .onAppear { refreshDrives() }
+        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didMountNotification)) { _ in refreshDrives() }
+        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didUnmountNotification)) { _ in refreshDrives() }
     }
 
     // MARK: Pieces
@@ -96,7 +114,9 @@ struct SidebarView: View {
     }
 
     private func sidebarRow(_ location: SidebarLocation) -> some View {
-        let selected = state.currentLocation == location
+        let selected = state.searchLabel.isEmpty && state.currentLocation == location &&
+            (state.mode == .demo || location.isVirtual ||
+             state.liveURL?.standardizedFileURL == location.liveURL(home: state.homeURL)?.standardizedFileURL)
         let title = location.title(mode: state.mode, homeName: state.homeDisplayName)
         return Button {
             state.selectLocation(location)
@@ -131,7 +151,127 @@ struct SidebarView: View {
                 if inside { hovered = location } else if hovered == location { hovered = nil }
             }
         }
+        .contextMenu {
+            if state.mode == .live, let url = location.liveURL(home: FileManager.default.homeDirectoryForCurrentUser), location != .icloud {
+                Button("Open in New Tab") { state.newTab(); state.openLiveFolder(url) }
+                Button("Open in New Window") { AppDelegate.shared.newWindow(at:url) }
+                if location == .desktop { Button("Open on Desktop") { AppDelegate.shared.desktopWindow() } }
+            }
+        }
         .animation(.spring(response: 0.30, dampingFraction: 0.86), value: state.currentLocation)
+    }
+
+    private func pinnedRow(_ url: URL) -> some View {
+        let selected = state.searchLabel.isEmpty && state.liveURL?.standardizedFileURL == url.standardizedFileURL && !state.currentLocation.isVirtual
+        return Button {
+            state.openLiveFolder(url)
+        } label: {
+            HStack(spacing: 12) {
+                Image(systemName: "folder.fill")
+                    .frame(width: 20)
+                    .foregroundColor(.white.opacity(0.55))
+                Text(url.lastPathComponent)
+                    .lineLimit(1)
+                Spacer(minLength: 0)
+            }
+            .font(Theme.font(14.5, .regular))
+            .foregroundColor(Theme.sidebarLabel)
+            .padding(.horizontal, 10)
+            .frame(width: pillWidth, height: Theme.sidebarRowHeight)
+            .background {
+                if selected { SidebarSelectionPill() }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .padding(.horizontal, Theme.sidebarPillX)
+        .modifier(FileDropModifier(destination: url))
+        .contextMenu {
+            if let i = state.pinnedFolderPaths.firstIndex(of: url.path) {
+                Button("Move Up") { state.pinnedFolderPaths.swapAt(i, i-1) }.disabled(i == 0)
+                Button("Move Down") { state.pinnedFolderPaths.swapAt(i, i+1) }.disabled(i+1 >= state.pinnedFolderPaths.count)
+            }
+            Button("Remove from Favourites") { state.unpinFolder(url) }
+        }
+        .help(url.path)
+    }
+
+    private func link(_ title: String, _ symbol: String, selected: Bool = false, tint: Color = .white.opacity(0.62), action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 12) {
+                Image(systemName: symbol).font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(tint).frame(width: 20)
+                Text(title).lineLimit(1).truncationMode(.middle)
+                Spacer(minLength: 0)
+            }
+            .font(Theme.font(14, .regular)).foregroundStyle(Theme.sidebarLabel)
+            .padding(.horizontal, 10)
+            .frame(width: pillWidth, height: Theme.sidebarRowHeight)
+            .background { if selected { SidebarSelectionPill() } }
+            .contentShape(Rectangle())
+        }.buttonStyle(.plain).padding(.horizontal, Theme.sidebarPillX)
+    }
+
+    @ViewBuilder private var libraryLinks: some View {
+        link("Trash", "trash", selected: state.inTrash) { state.showTrash() }
+            .contextMenu { Button("Empty Trash…") { state.emptyTrash() } }
+            .onDrop(of: [.fileURL], isTargeted: nil) { _ in
+                let urls = state.fileDragSource.activeURLs
+                guard !urls.isEmpty else { return false }
+                state.moveToBin(urls)
+                return true
+            }
+        ForEach(volumes) { volume in
+            link(volume.name, "externaldrive", selected: state.currentBrowsingURL?.path == volume.url.path) {
+                state.openLiveFolder(volume.url)
+            }
+            .modifier(FileDropModifier(destination: volume.url))
+            .contextMenu {
+                Button("Eject “\(volume.name)”") { state.eject(volume) }
+            }
+        }
+        if !state.savedSearches.isEmpty {
+            sectionTitle("Smart Folders").padding(.top, 18)
+            ForEach(state.savedSearches) { search in
+                link(search.name, "folder.badge.gearshape", selected: state.searchLabel == search.name, tint: Theme.countBlue) {
+                    state.openSearch(search)
+                }
+                .contextMenu {
+                    Button("Open in New Tab") { state.newTab(); state.openSearch(search) }
+                    Button("Remove Smart Folder") { state.savedSearches.removeAll { $0.id == search.id } }
+                }
+            }
+        }
+        Button { withAnimation(.easeOut(duration: 0.15)) { tagsExpanded.toggle() } } label: {
+            HStack {
+                sectionTitle("Tags")
+                Spacer()
+                Image(systemName: tagsExpanded ? "chevron.down" : "chevron.right")
+                    .font(.system(size: 10, weight: .semibold)).foregroundStyle(.secondary)
+            }.padding(.trailing, 19).contentShape(Rectangle())
+        }.buttonStyle(.plain).padding(.top, 16)
+        if tagsExpanded {
+            ForEach(state.sidebarTags, id: \.self) { tag in
+                link(tag, "circle.fill", selected: state.isSearchActive && state.rules.tag == tag, tint: TagPalette.color(for: tag)) {
+                    state.openSearch(FolderSearch(name: tag, rules: SearchRules(tag: tag)))
+                }
+                .contextMenu {
+                    if state.customTags.contains(tag) {
+                        Button("Unpin Tag") { state.customTags.removeAll { $0 == tag } }
+                    } else {
+                        Button("Pin Tag") { state.customTags.append(tag) }
+                    }
+                }
+            }
+        }
+    }
+
+    private func refreshDrives() {
+        Task {
+            volumes = await Task.detached(priority: .utility) {
+                FileSystemService.volumes().filter { !$0.isInternal && $0.url.path.hasPrefix("/Volumes/") }
+            }.value
+        }
     }
 
     private var footer: some View {

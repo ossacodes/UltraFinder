@@ -1,5 +1,6 @@
 import Foundation
 import AppKit
+import PDFKit
 
 /// Built-in verification suite (`UltraFinder --selftest`). Exercises the demo
 /// library, navigation, file operations, search and live filesystem helpers
@@ -22,6 +23,8 @@ enum SelfTest {
     static func runAndExit() -> Never {
         print("UltraFinder self-test")
         print("──────────────────────────────────────────────")
+        let preferences = UserDefaults.standard
+        let settings = preferences.dictionaryRepresentation().filter { $0.key.hasPrefix("uf.") }
         let s = AppState.shared
 
         // ── Demo library ────────────────────────────────────────────────
@@ -29,7 +32,15 @@ enum SelfTest {
         if s.mode != .demo { s.setMode(.demo) }
         s.selectLocation(.downloads)
         check("Downloads root has 12 folders", s.items.count == 12 && s.items.allSatisfy(\.isFolder))
-        let sectionCounts = s.groupedSections.map { "\($0.bucket.rawValue):\($0.items.count)" }
+        s.beginSearch()
+        s.searchKind = .image
+        s.refreshDerived()
+        check("Search type filter excludes other types", s.filteredItems.isEmpty)
+        s.searchKind = .folder
+        s.refreshDerived()
+        check("Search type filter includes matching types", s.filteredItems.count == 12)
+        s.closeSearch()
+        let sectionCounts = s.groupedSections.map { "\($0.title):\($0.items.count)" }
         check("Sections bucket as Today/Yesterday/Previous 7 Days/Earlier (3 each)",
               sectionCounts == ["Today:3", "Yesterday:3", "Previous 7 Days:3", "Earlier:3"])
         let rows = s.groupedSections.flatMap { $0.rows(columns: 2) }
@@ -183,12 +194,45 @@ enum SelfTest {
         let tmpRoot = fm.temporaryDirectory.appendingPathComponent("ultrafinder-selftest-\(UUID().uuidString)", isDirectory: true)
         do {
             try fm.createDirectory(at: tmpRoot, withIntermediateDirectories: true)
+            let oldPinnedPaths = s.pinnedFolderPaths
+            s.pinFolder(tmpRoot)
+            s.pinFolder(tmpRoot)
+            check("Favourite folder is saved once", s.pinnedFolderPaths.filter { $0 == tmpRoot.path }.count == 1)
+            s.unpinFolder(tmpRoot)
+            check("Favourite folder can be removed", !s.pinnedFolderPaths.contains(tmpRoot.path))
+            s.pinnedFolderPaths = oldPinnedPaths
+            s.setMode(.live)
+            s.selectLocation(.network)
+            s.openLiveFolder(tmpRoot)
+            check("Opening a volume from Network enters its folder",
+                  !s.currentLocation.isVirtual && s.liveURL?.standardizedFileURL == tmpRoot.standardizedFileURL)
+            let originalTab = s.activeTabID!
+            s.newTab()
+            let secondTab = s.activeTabID!
+            let child = try FileSystemService.createFolder(in: tmpRoot, named: "Tab Test")
+            s.openLiveFolder(child)
+            s.selectTab(originalTab)
+            check("Switching tabs restores the first folder", s.liveURL?.standardizedFileURL == tmpRoot.standardizedFileURL)
+            s.selectTab(secondTab)
+            check("Each tab retains its folder", s.liveURL?.standardizedFileURL == child.standardizedFileURL)
+            s.goBack()
+            check("Each tab keeps its navigation history", s.liveURL?.standardizedFileURL == tmpRoot.standardizedFileURL)
+            s.closeTab(secondTab)
+            check("Closing a tab returns to the other tab", s.tabs.count == 1 && s.activeTabID == originalTab)
+            try fm.removeItem(at: child)
+            s.setMode(.demo)
             let folder = try FileSystemService.createFolder(in: tmpRoot, named: "Alpha")
             check("createFolder creates Alpha", fm.fileExists(atPath: folder.path))
             let renamed = try FileSystemService.rename(folder, to: "Beta")
             check("rename Alpha → Beta", fm.fileExists(atPath: renamed.path) && renamed.lastPathComponent == "Beta")
             let textURL = tmpRoot.appendingPathComponent("hello.txt")
             try "Hello UltraFinder\n".write(to: textURL, atomically: true, encoding: .utf8)
+            let aliasURL = try FileSystemService.makeAlias(for: textURL)
+            let aliasData = try URL.bookmarkData(withContentsOf: aliasURL)
+            var stale = false
+            let resolved = try URL(resolvingBookmarkData: aliasData, options: [], relativeTo: nil, bookmarkDataIsStale: &stale)
+            check("Created alias resolves to the original file", resolved.standardizedFileURL == textURL.standardizedFileURL)
+            try fm.removeItem(at: aliasURL)
             // Simulate another app reading the selection before each return.
             // Use a private pasteboard so the user's clipboard stays intact.
             let board = NSPasteboard.withUniqueName()
@@ -231,17 +275,25 @@ enum SelfTest {
             check("SHA-256 of hello.txt has 64 hex chars", hash?.count == 64)
             let zip = try FileSystemService.compress([textURL], in: tmpRoot)
             check("compress creates hello.zip", fm.fileExists(atPath: zip.path) && zip.lastPathComponent == "hello.zip")
+            let extracted = try FileSystemService.extractZip(zip)
+            let extractedText = try String(contentsOf: extracted.appendingPathComponent(tmpRoot.lastPathComponent).appendingPathComponent("hello.txt"), encoding: .utf8)
+            check("Extracted ZIP contains original file", extractedText == "Hello UltraFinder\n")
+            try fm.removeItem(at: extracted)
             let moved = try FileSystemService.moveItem(dup, into: renamed)
             check("moveItem moves copy into Beta", moved.path.contains("/Beta/") && fm.fileExists(atPath: moved.path))
             let copiedBack = try FileSystemService.copyItem(renamed, into: tmpRoot)
             check("copyItem copies Beta back to root", fm.fileExists(atPath: copiedBack.path) && copiedBack.lastPathComponent == "Beta 2")
             let trashed = try FileSystemService.trash(copiedBack)
             check("trash removes Beta 2 from root", !fm.fileExists(atPath: copiedBack.path) && fm.fileExists(atPath: trashed.path))
+            try FileMove.apply([FileMove(from:trashed, to:copiedBack)])
+            check("Put back a temporary folder from Trash", fm.fileExists(atPath: copiedBack.path))
             check("isValidName rejects slashes and colons", !FileSystemService.isValidName("a/b") && !FileSystemService.isValidName("a:b") && FileSystemService.isValidName("Fine Name.txt"))
             check("uniqueURL appends counter", FileSystemService.uniqueURL(for: "hello.txt", in: tmpRoot).lastPathComponent == "hello 2.txt")
         } catch {
             check("Live filesystem operations threw: \(error.localizedDescription)", false)
         }
+        do { try localChecks(tmpRoot) } catch { check("Local operations: \(error)",false) }
+        do { try artworkChecks(tmpRoot) } catch { check("Media operations: \(error)",false) }
         try? fm.removeItem(at: tmpRoot)
 
         let snapshot = FileSystemService.networkSnapshot()
@@ -257,7 +309,176 @@ enum SelfTest {
         s.selectLocation(.downloads)
 
         print("──────────────────────────────────────────────")
+        for key in preferences.dictionaryRepresentation().keys where key.hasPrefix("uf.") && settings[key] == nil {
+            preferences.removeObject(forKey:key)
+        }
+        for (key,value) in settings { preferences.set(value,forKey:key) }
         print("Result: \(passed) passed, \(failed) failed")
         exit(failed == 0 ? 0 : 1)
+    }
+}
+
+extension SelfTest {
+    private static func localChecks(_ root: URL) throws {
+        print("Finder file actions and views")
+        let fm = FileManager.default
+        let base = try FileSystemService.createFolder(in:root,named:"Local")
+        let files = ["Ocean.txt","Night.txt"].map { base.appendingPathComponent($0) }
+        for file in files { try Data(file.lastPathComponent.utf8).write(to:file) }
+        let rule = RenameRule(style:.format, text:"Shot", start:7)
+        let plan = try rule.plan(files)
+        check("Numbered batch rename keeps extensions", plan.map { $0.to.lastPathComponent } == ["Shot 007.txt","Shot 008.txt"])
+        let replaced = try RenameRule(style:.replace,text:"Day",find:"Night").plan(files)
+        check("Replace skips unchanged names",replaced.count == 1 && replaced[0].to.lastPathComponent == "Day.txt")
+        let prefix = try RenameRule(style:.prefix,text:"1-").plan(files)
+        let suffix = try RenameRule(style:.suffix,text:"-b").plan(files)
+        check("Prefix and suffix apply to the stem",prefix[0].to.lastPathComponent == "1-Ocean.txt" && suffix[0].to.lastPathComponent == "Ocean-b.txt")
+        check("Invalid rename cannot leave folder",(try? RenameRule(text:"../outside").plan(files)) == nil)
+        try Data().write(to:plan[1].to)
+        check("Preflight catches existing file", (try? FileMove.apply(plan)) == nil && fm.fileExists(atPath:files[0].path))
+        try fm.removeItem(at:plan[1].to)
+        let broken = [plan[0],FileMove(from:base.appendingPathComponent("Missing"),to:plan[1].to)]
+        check("Failure midway rolls back prior moves", (try? FileMove.apply(broken)) == nil && fm.fileExists(atPath:files[0].path))
+        try FileMove.apply(plan)
+        let undo = UndoRecord(moves:plan,created:[])
+        check("Batch rename writes both names", plan.allSatisfy { fm.fileExists(atPath:$0.to.path) })
+        let redo = try undo.restore()
+        check("Undo restores the original file names", files.allSatisfy { fm.fileExists(atPath:$0.path) })
+        _ = try redo.repeatAction()
+        check("Redo reapplies a rename",plan.allSatisfy { fm.fileExists(atPath:$0.to.path) })
+        let stale = UndoRecord(moves:plan,created:[])
+        try fm.moveItem(at:plan[0].to,to:files[0])
+        try Data("replacement".utf8).write(to:plan[0].to)
+        check("Undo refuses replaced file identity", (try? stale.restore()) == nil && UndoRecord.identity(plan[0].to) != stale.identities[plan[0].to])
+        try fm.removeItem(at:plan[0].to)
+        try FileMove.apply([plan[1].reversed])
+        let (folder,moves) = try FileSystemService.group(files,in:base)
+        check("New Folder with Selection groups originals",FileSystemService.countChildren(of:folder, includeHidden:false) == 2)
+        let redoFolder = try UndoRecord(moves:moves,created:[folder]).restore()
+        check("Undo grouping restores items and removes folder",!fm.fileExists(atPath:folder.path) && fm.fileExists(atPath:files[0].path))
+        _ = try redoFolder.repeatAction()
+        check("Redo grouping restores folder and moves",FileSystemService.countChildren(of:folder,includeHidden:false) == 2)
+        try FileMove.apply(moves.map(\.reversed))
+        let dest = try FileSystemService.transfer(files[0],into:folder,move:true)!
+        try UndoRecord(moves:[FileMove(from:files[0],to:dest)],created:[]).restore()
+        check("Drag move can be undone",fm.fileExists(atPath:files[0].path) && !fm.fileExists(atPath:dest.path))
+        check("Drop into descendant rejected",(try? FileSystemService.transfer(base, into:folder, move:false)) == nil)
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        FileClipboard.write(files,cut:false,board:board)
+        check("File clipboard round-trips multiple URLs",FileClipboard.read(board).map(\.path) == files.map(\.path))
+        let original = try FileAccess.read(files[0])
+        try FileAccess.change(files[0],mode:0o600,original:original)
+        check("Permissions saved on disk", (try? FileAccess.read(files[0])) == 0o600)
+        try FileAccess.change(files[0],mode:original,original:0o600)
+        let link = base.appendingPathComponent("link")
+        try fm.createSymbolicLink(at:link,withDestinationURL:files[0])
+        check("Permissions refuse symlinks",(try? FileAccess.read(link)) == nil && (try? FileAccess.change(link,mode:0o700,original:original)) == nil)
+        try FinderTags.edit(files, adding:["UF Sample","UF Second"], removing:[])
+        try FinderTags.edit(files, adding:[], removing:["UF Second"])
+        let tagged = try FileSystemService.list(directory:base,includeHidden:false).filter { files.map(\.lastPathComponent).contains($0.name) }
+        check("Multiple files retain custom tags",tagged.count == 2 && tagged.allSatisfy { $0.tags == ["UF Sample"] })
+        var rules = SearchRules(tag:"uf sample",days:1)
+        check("Search by tag and date",tagged.allSatisfy { rules.matches($0) })
+        rules.minimumMB = 1
+        check("Search rejects items below size threshold",tagged.allSatisfy { !rules.matches($0) })
+        rules.contents = true
+        let search = FolderSearch(name:"Smart",text:"file",kind:.text,rules:rules)
+        let encoded = try JSONEncoder().encode(search)
+        let decoded = try JSONDecoder().decode(FolderSearch.self,from:encoded)
+        check("Smart Folder retains combined search rules",decoded == search)
+        let single = FolderSearch(name:"Simple",text:"file")
+        check("One Spotlight rule does not use compound predicate", !(single.predicate is NSCompoundPredicate))
+        for query in [single,search,FolderSearch(name:"Recent",recent:true), FolderSearch(name:"Tag",rules:SearchRules(tag:"Blue"))] {
+            let spotlight = NSMetadataQuery()
+            spotlight.predicate = query.predicate
+            check("Spotlight accepts \(query.name) predicate",spotlight.predicate != nil)
+        }
+        let browser = AppState(arguments:["UF","--demo","--view=list"])
+        let second = AppState(arguments:["UF","--demo","--view=grid"])
+        let child = browser.flatSortedItems.first(where: { ($0.childCount ?? 0) > 0 })!
+        let count = browser.flatSortedItems.count
+        browser.expand(child)
+        check("Expansion reveals indented rows",browser.flatSortedItems.count > count && browser.listDepth.values.contains(1))
+        browser.expand(child)
+        check("Collapse restores original rows",browser.flatSortedItems.count == count)
+        browser.setSearchScope(.folder)
+        browser.beginSearch()
+        browser.setSearchText(child.name)
+        let tab = browser.activeTabID!
+        browser.newTab()
+        browser.moveTab(-1)
+        check("Tab switching retains search",browser.activeTabID == tab && browser.searchText == child.name)
+        check("Window state is independent",!second.isSearchActive && second.viewMode == .grid && second.tabs.count == 1)
+        second.selectByTyping(String(child.name.prefix(2)))
+        check("Type to select",second.primarySelectedItem?.name.hasPrefix(String(child.name.prefix(2))) == true)
+        let section = second.groupedSections[0]
+        second.toggleStack(section.title)
+        check("Collapsed groups excluded from selection",Set(section.items.map(\.id)).isDisjoint(with:second.orderedItems.map(\.id)))
+        second.toggleStack(section.title)
+        check("Expanded group reappears",second.orderedItems.count == second.items.count)
+        let layout = ViewOptions(group:.kind,iconSize:88,spacing:12)
+        let loaded = try JSONDecoder().decode(ViewOptions.self,from:JSONEncoder().encode(layout))
+        check("View settings persist",layout == loaded)
+        for mode in GroupMode.allCases {
+            let items = mode.sections(tagged).flatMap(\.items)
+            check("Grouping by \(mode.rawValue) keeps each file",items.count == tagged.count && Set(items.map(\.id)) == Set(tagged.map(\.id)))
+        }
+        let live = AppState(arguments:["UF","--live","--open-live=" + base.path])
+        defer { live.stopBrowsing() }
+        live.items = tagged
+        live.openSearch(FolderSearch(name:"Tagged",directory:base,scope:.folder,rules:SearchRules(tag:"UF Sample")), navigate:false)
+        check("Live Smart Folder filters local files",live.filteredItems.count == 2)
+        if !live.items.isEmpty { live.items[0].tags = [] }
+        live.refreshDerived()
+        check("Removing a tag updates matches",live.filteredItems.count == 1)
+        live.layout = layout
+        live.rememberView()
+        live.layoutPath = nil
+        live.layout = ViewOptions()
+        live.restoreView()
+        check("Folder restores its own layout",live.layout.group == .kind && live.layout.iconSize == 88)
+        let window = UltraWindow(contentRect:NSRect(x:0,y:0,width:800,height:600),styleMask:.borderless,backing:.buffered,defer:true)
+        window.pinToDesktop(true)
+        check("Desktop window level is below standard windows",window.level.rawValue < NSWindow.Level.normal.rawValue)
+        window.level = .normal
+    }
+
+    private static func artworkChecks(_ root: URL) throws {
+        print("Icons, Quick Look and Quick Actions")
+        let source = root.appendingPathComponent("Photo.png")
+        let canvas = NSBitmapImageRep(bitmapDataPlanes:nil,pixelsWide:160,pixelsHigh:92,bitsPerSample:8,samplesPerPixel:4,hasAlpha:true,isPlanar:false,colorSpaceName:.deviceRGB,bytesPerRow:0,bitsPerPixel:0)!
+        for y in 0..<92 { for x in 0..<160 { canvas.setColor(NSColor(deviceRed: 0.1, green: 0.3, blue: 0.9, alpha: 1),atX:x,y:y) } }
+        let original = canvas.representation(using:.png,properties:[:])!
+        try original.write(to:source)
+        let rotated = try MediaExport.left.run([source])
+        let pixels = NSBitmapImageRep(data:try Data(contentsOf:rotated))
+        check("Rotate Left swaps image dimensions",pixels?.pixelsWide == 92 && pixels?.pixelsHigh == 160)
+        let upright = try MediaExport.right.run([rotated])
+        check("Rotate Right returns original size",NSImage(contentsOf:upright)?.size.width == 160)
+        let jpeg = try MediaExport.jpeg.run([source])
+        let png = try MediaExport.png.run([jpeg])
+        check("JPEG and PNG convert without overwriting",NSImage(contentsOf:jpeg) != nil && png != source && NSImage(contentsOf:png) != nil)
+        let pdf = try MediaExport.pdf.run([source,rotated])
+        check("Create two-page PDF",PDFDocument(url:pdf)?.pageCount == 2)
+        let merged = try MediaExport.pdf.run([pdf,jpeg])
+        check("Merge PDF and image in order",PDFDocument(url:merged)?.pageCount == 3)
+        let stroke = InkStroke(page:0,color:.red,points:[CGPoint(x:0.1,y:0.5),CGPoint(x:0.9,y:0.5)])
+        let marked = try AnnotationExport.save(url:source,strokes:[stroke])
+        let markedRep = NSBitmapImageRep(data:try Data(contentsOf:marked))
+        // At 160 px the stroke is 0.8 px wide and straddles two rows.
+        let center = markedRep?.colorAt(x:80,y:46)?.redComponent ?? 0
+        let outside = markedRep?.colorAt(x:80,y:36)?.redComponent ?? 1
+        check("Image markup adds ink at correct location", center > outside + 0.2 && outside < 0.2)
+        let markedPDF = try AnnotationExport.save(url:pdf,strokes:[stroke])
+        check("PDF markup saves a separate ink annotation",PDFDocument(url:markedPDF)?.page(at:0)?.annotations.count == 1 && PDFDocument(url:pdf)?.page(at:0)?.annotations.count == 0)
+        check("Image original unchanged",(try? Data(contentsOf:source)) == original)
+        let testFolder = try FileSystemService.createFolder(in:root,named:"Artwork")
+        guard let icon = FolderArtwork(angle:45,symbol:"star.fill",side:256).render() else { check("Render icon",false); return }
+        check("High resolution icon renders",icon.representations.first?.pixelsWide == 512)
+        check("Custom icon installed",NSWorkspace.shared.setIcon(icon,forFile:testFolder.path,options:[]))
+        check("Custom icon detected in listing",FileSystemService.makeItem(url:testFolder,includeHidden:false)?.customIcon == true)
+        check("Restore default icon",NSWorkspace.shared.setIcon(nil,forFile:testFolder.path,options:[]) && FileSystemService.makeItem(url:testFolder,includeHidden:false)?.customIcon == false)
+        check("Quick Look and automation executables available",NSClassFromString("QLPreviewView") != nil && ["/usr/bin/shortcuts","/usr/bin/automator"].allSatisfy { FileManager.default.isExecutableFile(atPath:$0) })
     }
 }

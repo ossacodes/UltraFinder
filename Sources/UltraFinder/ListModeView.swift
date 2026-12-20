@@ -61,12 +61,12 @@ struct ListModeView: View {
 
     private let rowHeight: CGFloat = 32
     private let hPad: CGFloat = 16
-    private let dateW: CGFloat = 154
-    private let sizeW: CGFloat = 84
-    private let kindW: CGFloat = 128
+    private var dateW: CGFloat { state.layout.showDate && paneWidth >= 465 ? 154 : 0 }
+    private var sizeW: CGFloat { state.layout.showSize && paneWidth >= 345 ? 84 : 0 }
+    private var kindW: CGFloat { state.layout.showKind && paneWidth >= 625 ? 128 : 0 }
 
     private var nameWidth: CGFloat {
-        max(140, paneWidth - hPad * 2 - dateW - sizeW - kindW - 36)
+        max(76, paneWidth - hPad * 2 - dateW - sizeW - kindW - 64)
     }
 
     var body: some View {
@@ -79,7 +79,7 @@ struct ListModeView: View {
                         let items = state.flatSortedItems
                         ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
                             ListRowView(
-                                item: item,
+                                item: item, paneWidth: paneWidth, depth: state.listDepth[item.id] ?? 0, isExpanded: state.expanded[item.id] != nil,
                                 selected: state.selection.contains(item.id),
                                 isAlt: index % 2 == 1,
                                 nameWidth: nameWidth,
@@ -118,11 +118,11 @@ struct ListModeView: View {
             sortHeader(.name, title: "Name")
                 .frame(width: nameWidth + 36, alignment: .leading)
             sortHeader(.dateModified, title: "Date Modified")
-                .frame(width: dateW, alignment: .leading)
+                .frame(width: dateW, alignment: .leading).clipped().opacity(dateW > 0 ? 1 : 0)
             sortHeader(.size, title: "Size")
-                .frame(width: sizeW, alignment: .trailing)
+                .frame(width: sizeW, alignment: .trailing).clipped().opacity(sizeW > 0 ? 1 : 0)
             sortHeader(.kind, title: "Kind")
-                .frame(width: kindW, alignment: .leading)
+                .frame(width: kindW, alignment: .leading).clipped().opacity(kindW > 0 ? 1 : 0)
                 .padding(.leading, 12)
         }
         .padding(.horizontal, hPad)
@@ -161,6 +161,9 @@ struct ListModeView: View {
 /// hover, so selection/hover changes redraw only the affected rows.
 struct ListRowView: View, Equatable {
     let item: FileItem
+    let paneWidth: CGFloat
+    let depth: Int
+    let isExpanded: Bool
     let selected: Bool
     let isAlt: Bool
     let nameWidth: CGFloat
@@ -172,12 +175,12 @@ struct ListRowView: View, Equatable {
     @State private var hovered = false
 
     private let rowHeight: CGFloat = 32
-    private let dateW: CGFloat = 154
-    private let sizeW: CGFloat = 84
-    private let kindW: CGFloat = 128
+    private var dateW: CGFloat { state.layout.showDate && paneWidth >= 465 ? 154 : 0 }
+    private var sizeW: CGFloat { state.layout.showSize && paneWidth >= 345 ? 84 : 0 }
+    private var kindW: CGFloat { state.layout.showKind && paneWidth >= 625 ? 128 : 0 }
 
     static func == (lhs: ListRowView, rhs: ListRowView) -> Bool {
-        lhs.item == rhs.item
+        lhs.item == rhs.item && lhs.depth == rhs.depth && lhs.isExpanded == rhs.isExpanded && lhs.paneWidth == rhs.paneWidth
             && lhs.selected == rhs.selected
             && lhs.isAlt == rhs.isAlt
             && lhs.nameWidth == rhs.nameWidth
@@ -188,36 +191,43 @@ struct ListRowView: View, Equatable {
 
     var body: some View {
         HStack(spacing: 0) {
-            HStack(spacing: 9) {
+            HStack(spacing: 6) {
+                if item.isFolder && !state.isSearchActive {
+                    Button { state.expand(item) } label: {
+                        Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                            .font(.system(size: 10, weight: .bold)).foregroundStyle(.secondary)
+                            .frame(width: 16, height: 26).contentShape(Rectangle())
+                    }.buttonStyle(.plain).help(isExpanded ? "Collapse" : "Expand")
+                } else { Color.clear.frame(width: 16) }
                 ItemMiniIcon(item: item, size: 23)
                     .frame(width: 26, height: 26)
                 Text(item.name)
-                    .font(Theme.font(13.5, selected ? .semibold : .regular))
+                    .font(Theme.font(state.layout.textSize + 0.5, selected ? .semibold : .regular))
                     .foregroundColor(selected ? .white : Theme.itemLabel)
                     .lineLimit(1)
                     .truncationMode(.middle)
                 Spacer(minLength: 4)
             }
-            .padding(.leading, 6)
+            .padding(.leading, 4 + min(CGFloat(depth * 15), nameWidth * 0.45))
             .frame(width: nameWidth + 36, alignment: .leading)
 
             Text(dateText)
                 .font(Theme.font(12.5, .regular))
                 .foregroundColor(selected ? Color.white.opacity(0.9) : Color.white.opacity(0.58))
                 .lineLimit(1)
-                .frame(width: dateW, alignment: .leading)
+                .frame(width: dateW, alignment: .leading).clipped().opacity(dateW > 0 ? 1 : 0)
 
             Text(sizeText)
                 .font(Theme.font(12.5, .regular))
                 .foregroundColor(selected ? Color.white.opacity(0.9) : Color.white.opacity(0.58))
                 .lineLimit(1)
-                .frame(width: sizeW, alignment: .trailing)
+                .frame(width: sizeW, alignment: .trailing).clipped().opacity(sizeW > 0 ? 1 : 0)
 
             Text(kindText)
                 .font(Theme.font(12.5, .regular))
                 .foregroundColor(selected ? Color.white.opacity(0.9) : Color.white.opacity(0.58))
                 .lineLimit(1)
-                .frame(width: kindW, alignment: .leading)
+                .frame(width: kindW, alignment: .leading).clipped().opacity(kindW > 0 ? 1 : 0)
                 .padding(.leading, 12)
         }
         .frame(height: rowHeight)

@@ -62,6 +62,7 @@ struct MainPaneView: View {
         }
         .frame(width: paneWidth, height: paneHeight, alignment: .topLeading)
         .clipped()
+        .sheet(isPresented: $state.showViewOptions) { ViewOptionsPanel().environmentObject(state) }
         .animation(.spring(response: 0.34, dampingFraction: 0.86), value: state.showInspector)
     }
 
@@ -82,7 +83,7 @@ struct MainPaneView: View {
             }
             .frame(width: available, height: bodyHeight)
         } else if state.filteredItems.isEmpty && !state.isDeepSearching {
-            EmptyFolderView(query: state.searchText, isSearch: state.isSearchActive && !state.searchText.isEmpty) {
+            EmptyFolderView(query: state.searchText.isEmpty ? state.searchLabel : state.searchText, isSearch: state.isSearchActive && state.hasQuery) {
                 state.beginNewFolder()
             }
             .frame(width: available, height: bodyHeight)
@@ -103,17 +104,18 @@ struct MainPaneView: View {
     // MARK: Header
 
     private var header: some View {
-        ZStack(alignment: .topLeading) {
+        let inset: CGFloat = state.showSidebar || state.tabs.count > 1 ? 0 : 92
+        return ZStack(alignment: .topLeading) {
             WindowDragView(enabled: true)
                 .frame(width: paneWidth, height: Theme.headerHeight)
 
             NavigationPill()
                 .frame(width: Theme.navPillRect.width, height: Theme.navPillRect.height)
-                .offset(x: Theme.navPillRect.minX, y: Theme.navPillRect.minY)
+                .offset(x: inset + Theme.navPillRect.minX, y: Theme.navPillRect.minY)
 
             if state.isSearchActive {
-                SearchFieldView(availableWidth: max(180, paneWidth - Theme.titleX - 84))
-                    .offset(x: Theme.titleX, y: 16)
+                SearchFieldView(availableWidth: max(180, paneWidth - inset - Theme.titleX - 84))
+                    .offset(x: inset + Theme.titleX, y: 16)
             } else {
                 Text(state.displayTitle)
                     .font(Theme.font(18, .semibold))
@@ -121,8 +123,8 @@ struct MainPaneView: View {
                     .foregroundColor(Theme.titleText)
                     .lineLimit(1)
                     .truncationMode(.tail)
-                    .frame(width: max(120, paneWidth - Theme.titleX - 84), height: Theme.navPillRect.height, alignment: .leading)
-                    .offset(x: Theme.titleX, y: Theme.navPillRect.minY)
+                    .frame(width: max(120, paneWidth - inset - Theme.titleX - 84), height: Theme.navPillRect.height, alignment: .leading)
+                    .offset(x: inset + Theme.titleX, y: Theme.navPillRect.minY)
             }
 
             HStack(spacing: 4) {
@@ -221,6 +223,7 @@ struct MoreMenuButton: View {
                     }
                 }
                 Divider()
+                Button { state.showViewOptions = true } label: { Label("View Options…", systemImage: "slider.horizontal.3") }
                 Button {
                     state.toggleInspector()
                 } label: {
@@ -252,6 +255,8 @@ struct MoreMenuButton: View {
                 }
             }
             Section("Actions") {
+                Button { AppDelegate.shared.newWindow() } label: { Label("New Window", systemImage: "macwindow.badge.plus") }
+                Button { state.newTab() } label: { Label("New Tab", systemImage: "plus.square.on.square") }
                 Button { state.beginNewFolder() } label: { Label("New Folder", systemImage: "folder.badge.plus") }
                 Button { state.paste() } label: { Label("Paste Items", systemImage: "doc.on.clipboard") }.disabled(!state.canPaste)
                 Button { state.openCurrentInTerminal() } label: { Label("Open in Terminal", systemImage: "terminal") }
@@ -282,6 +287,7 @@ extension AppState {
 struct SearchFieldView: View {
     @EnvironmentObject private var state: AppState
     @FocusState private var focused: Bool
+    @State private var showFilters = false
     let availableWidth: CGFloat
 
     var body: some View {
@@ -289,7 +295,7 @@ struct SearchFieldView: View {
             Image(systemName: state.isDeepSearching ? "arrow.triangle.2.circlepath" : "magnifyingglass")
                 .font(.system(size: 11, weight: .semibold))
                 .foregroundColor(Color.white.opacity(0.55))
-            TextField("Search \(state.displayTitle)", text: Binding(
+            TextField(state.searchLabel.isEmpty ? (state.searchScope == .mac ? "Search This Mac" : "Search \(state.displayTitle)") : state.searchLabel, text: Binding(
                 get: { state.searchText },
                 set: { state.setSearchText($0) }
             ))
@@ -311,24 +317,20 @@ struct SearchFieldView: View {
                 .buttonStyle(.plain)
             }
             Button {
-                state.setSearchScope(state.searchScope == .folder ? .deep : .folder)
+                showFilters.toggle()
             } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: state.searchScope == .folder ? "folder" : "square.stack.3d.up")
-                        .font(.system(size: 9.5, weight: .semibold))
-                    Text(state.searchScope == .folder ? "Folder" : "Subfolders")
-                        .font(Theme.font(10.5, .semibold))
+                HStack(spacing: 5) {
+                    Image(systemName: "slider.horizontal.3")
+                    if availableWidth > 310 { Text(state.searchKind?.label ?? state.searchScope.title) }
                 }
-                .foregroundColor(state.searchScope == .deep ? Color.white.opacity(0.95) : Color.white.opacity(0.6))
-                .padding(.horizontal, 9)
-                .frame(height: 22)
-                .background(
-                    Capsule().fill(state.searchScope == .deep ? Theme.accent.opacity(0.55) : Color.white.opacity(0.08))
-                )
-                .overlay(Capsule().strokeBorder(Color.white.opacity(0.12), lineWidth: 0.8))
+                .font(.system(size: 11, weight: .medium))
+                .padding(.horizontal, 9).frame(height: 23)
+                .background(Capsule().fill(state.rules.hasFilter || state.searchKind != nil || state.searchScope != .folder ? Theme.accent.opacity(0.55) : Color.white.opacity(0.09)))
             }
-            .buttonStyle(.plain)
-            .help("Search scope: \(state.searchScope.title)")
+            .buttonStyle(.plain).help("Filters and Smart Folders")
+            .popover(isPresented: $showFilters) { FilterPanel().environmentObject(state) }
+            Button { state.closeSearch() } label: { Image(systemName: "xmark").font(.system(size: 11)) }
+                .buttonStyle(.plain).help("Close Search")
         }
         .padding(.horizontal, 13)
         .frame(width: max(200, availableWidth), height: 32)

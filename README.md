@@ -2,7 +2,7 @@
 
 UltraFinder is a native macOS file browser built with SwiftUI and AppKit. A smoked glass sidebar and a slate-tinted file pane pick up the colors of the desktop and windows behind them.
 
-**Everything you see in the window is live, real UI.** The reference image is not shipped, linked or drawn anywhere in the app. The app is a single native macOS window — native traffic lights, native rounded corners and titlebar, full-size content extending edge to edge, no wallpaper, no outer margin, no simulated desktop, no decorative frame.
+Each browser window has its own selection, navigation history, and tabs. The window uses a transparent background and custom traffic lights.
 
 ![UltraFinder showing grouped Downloads over a landscape background](screenshots/desktop-glass.png)
 
@@ -47,7 +47,7 @@ xcrun --sdk macosx swift build
 
 ```sh
 ./UltraFinder.app/Contents/MacOS/UltraFinder --selftest
-# 78 checks, 0 failures (theme tokens, grid math, sidebar metric, layout, filesystem ops, search, history, selection-performance regressions …)
+# Includes temporary-file checks for renaming, undo, tags, permissions, media export and icons.
 ```
 
 ---
@@ -74,7 +74,7 @@ Switch with the footer pill or `⇧⌘L`.
 
 ### Navigation & window chrome
 
-- Native macOS window controls sit over the translucent sidebar. Enabling Reduce Transparency in macOS Accessibility settings switches the window to a solid backdrop.
+- Custom window controls sit over the translucent sidebar. Enabling Reduce Transparency in macOS Accessibility settings switches the window to a solid backdrop.
 - Sidebar drag strip aligned with the traffic lights, then **Favourites** (Downloads, Documents, Desktop, Applications) and **Locations** (iCloud Drive, home folder, AirDrop, Network). Rows scroll independently when the window is short; the Demo/Live footer and Settings gear stay pinned to the bottom.
 - Back/forward glass capsule, large current-folder title, search and "more" buttons. Back/forward are true history stacks.
 - The sidebar scales from 180 to 220 pt. The grid recomputes its columns when the window or the inspector changes size.
@@ -86,18 +86,24 @@ Switch with the footer pill or `⇧⌘L`.
 - New Folder (`⇧⌘N`), Rename (`↩` / context menu), Duplicate (`⌘D`), Copy / Cut / Paste (`⌘C` / `⌘X` / `⌘V`) of files *and* folders (recursive copy, cut-move with name-collision handling), Move to Trash (`⌘⌫`, moves to real `~/.Trash` in Live mode), Compress (`⌃⌘Z`, real `.zip` archives in Live mode and simulated archives in Demo mode), Copy Path (`⌥⌘C`), Reveal in Finder, Open (`⌘O` / double-click), Quick Look (`Space`), Open in Terminal (`⇧⌘T`, Live mode).
 - Context menus in all four views and the sidebar.
 - Rename, New Folder and Go-to-Folder sheets with validation; Settings and Keyboard Shortcuts sheets. Settings persist (`UserDefaults`) for view mode, hidden files, inspector, status bar, sidebar favourites, sort order and demo/live preference.
-- Name search, plus **Search This Mac / subfolders** with a recursive index over the current folder (demo or live).
+- Search the current folder, scan its subfolders, or use Spotlight with This Mac. The scope button opens filters for file type, tag, date and minimum size. Save a named search to reopen it from the Smart Folders section. Indexed results depend on Spotlight coverage. Subfolder and Spotlight searches display up to 1,000 matches.
 - Show Hidden Files (`⇧⌘.`), Refresh (`⌘R`), Select All (`⌘A`), arrow-key selection that respects the responsive grid column count, Return to open/rename.
 - **Inspector** (`⌘I`): preview hero, name, kind, size, item count, created/modified dates, tag chips, folder summary, multi-selection totals and quick actions (Open, Quick Look, Rename, Get Info).
 - **Quick Look** overlay (`Space`) with real thumbnails/PDF/video/icon preview and metadata.
 - **Command palette** (`⌘K`) fuzzy-searching every action, plus navigation to favourites/locations.
-- Drag-and-drop to the Trash or between apps is not implemented (copy/paste, context menus and Trash handle moving); this is the main functional gap versus Finder.
+- Drag files into folders or other apps. Dropping an item back into its source folder leaves it in place. Use the sidebar Trash to discard items. Put Back uses the current window’s history and falls back to Finder for other items.
+- Select multiple files and press Return to preview a batch rename. Undo and redo cover file moves, renames, grouping and creation. Undoing creation moves the output to Trash.
+- Open View Options to adjust icon size, spacing, grouping and list columns by folder. Click a group heading to collapse it or use the disclosure arrow in List to expand a folder.
+- Right-click a file or folder to edit tags or customize its icon. The inspector offers permissions and default app controls. Quick Actions can convert and rotate images, combine PDFs and images, and save marked copies. Originals stay intact.
+- Use the Window menu to open a browser on the Desktop or pin and unpin a window. Finder’s desktop settings stay unchanged.
 
 ### Keyboard shortcuts
 
 | Area | Shortcut |
 |---|---|
-| Navigation | `⌘[` / `⌘]` back/forward · `⌘↑` enclosing folder · `⇧⌘G` Go to Folder · `⌘O` / `↩` open · arrows move selection · `⌘A` select all |
+| Windows | `⌘N` new window · `⌘T` new tab · `⌃Tab` next tab · `⌘J` view options · `⌃⌘S` sidebar |
+| Organize | `⌥⌘I` customize icon · `⌥⌘T` edit tags · `⌃⌘N` group selection · `⌥⌘V` move here · `⌘Z` undo · `⇧⌘Z` redo |
+| Navigation | `⌘[` / `⌘]` back/forward · `⌘↑` enclosing folder · `⇧⌘G` Go to Folder · `⌘O` / `⌘↓` open · arrows move selection · `⌘A` select all |
 | Search & views | `⌘F` search this folder · `⇧⌘F` deep search · `⌘K` command palette · `⌘1`–`⌘4` Icons/List/Columns/Gallery · `⌘I` inspector · `⇧⌘.` hidden files · `Space` Quick Look · `⌘R` refresh |
 | Files | `⇧⌘N` new folder · `↩` rename (selected item) · `⌘D` duplicate · `⌘C`/`⌘X`/`⌘V` copy/cut/paste · `⌥⌘C` copy path · `⌘⌫` move to Trash · `⌃⌘Z` compress |
 | Workspace | `⇧⌘L` Demo/Live · `⇧⌘T` open in Terminal · `⌘,` settings · `⌘/` shortcuts · `⇧⌘/` status bar · `Esc` close overlay |
@@ -183,9 +189,7 @@ Where it diverges or falls short:
 - **Status bar**: UltraFinder's translucent bottom status bar takes layout space below the scrolling content (rows never scroll underneath it); the reference crop ends before any status bar is visible.
 - **Demo content**: names, counts and dates are synthetic demo data; the reference's folder names/counts are reproduced for the visible grid but the library is not the reference screenshot.
 - **Folder gloss** is consistent across icons. The glass tint varies with the desktop.
-- **Functionality gaps**: no drag-and-drop (to Trash or other apps), no tabs and no archive expansion, Quick Look thumbnails are basic, no network browsing behind the Network/AirDrop/iCloud placeholder views. Live deep search is recursive but not indexed with Spotlight and large trees may take a moment.
-
-**Score: 8.5 / 10** — 9/10 for native-window craft and breadth of working file-management functionality (78 passing checks) at normal Finder density, 8/10 for closeness to the (deliberately oversized) reference, with deductions for the intentional scale difference, approximated sidebar glyphs and the missing drag-and-drop.
+- Server discovery, network connections, AirDrop transfers and cloud transfer controls are deferred. Finder extension actions open the selection in Finder.
 
 ---
 

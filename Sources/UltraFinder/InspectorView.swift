@@ -71,7 +71,7 @@ enum TagPalette {
             "Gray": Color(r: 140, g: 144, b: 152)
         ]
         if let c = known[tag] { return c }
-        let hash = abs(tag.hashValue)
+        let hash = tag.utf8.reduce(0) { (($0 &* 31) &+ Int($1)) & 0x7fffffff }
         let palette: [Color] = [
             Color(r: 86, g: 140, b: 255), Color(r: 186, g: 118, b: 255), Color(r: 72, g: 196, b: 140),
             Color(r: 255, g: 160, b: 76), Color(r: 255, g: 108, b: 132), Color(r: 70, g: 190, b: 214)
@@ -243,6 +243,10 @@ struct InspectorView: View {
                     state.updateTags(for: item, remove: tag)
                 }
                 Menu {
+                    if let url = item.url {
+                        Button("Edit Tags…") { state.itemEditor = .tags([url]) }
+                        Divider()
+                    }
                     let available = TagPalette.presets.filter { !item.tags.contains($0) }
                     if available.isEmpty {
                         Text("All preset tags added")
@@ -269,6 +273,15 @@ struct InspectorView: View {
                 .menuStyle(.borderlessButton)
                 .menuIndicator(.hidden)
                 .fixedSize()
+            }
+
+            if let url = item.url {
+                section("Access") {
+                    Button { state.itemEditor = .access(url) } label: { Label("Permissions…", systemImage: "lock.shield") }
+                    if !item.isFolder {
+                        DefaultAppMenu(url: url)
+                    }
+                }
             }
 
             section("Location") {

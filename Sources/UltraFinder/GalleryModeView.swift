@@ -44,8 +44,13 @@ struct GalleryModeView: View {
             if let item = current {
                 VStack(spacing: 16) {
                     Spacer(minLength: 0)
-                    ItemVisual(item: item, folderWidth: 128, glyphSize: 104)
-                        .shadow(color: Color.black.opacity(0.35), radius: 12, y: 8)
+                    if let url = item.url, !item.isFolder && item.kind != .application {
+                        SystemPreview(url: url).id(url).clipShape(RoundedRectangle(cornerRadius: 12))
+                    } else {
+                        ItemVisual(item: item, folderWidth: 128, glyphSize: 104)
+                            .shadow(color: Color.black.opacity(0.35), radius: 12, y: 8)
+                    }
+                    if item.url != nil { QuickActionsMenu(items: [item]).fixedSize() }
                     VStack(spacing: 5) {
                         Text(item.name)
                             .font(Theme.font(17, .semibold))

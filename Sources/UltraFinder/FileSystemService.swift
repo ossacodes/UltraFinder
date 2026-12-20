@@ -47,7 +47,7 @@ enum FileSystemService {
 
     static let resourceKeys: [URLResourceKey] = [
         .isDirectoryKey, .isPackageKey, .isApplicationKey, .isHiddenKey, .isSymbolicLinkKey,
-        .fileSizeKey, .creationDateKey, .contentModificationDateKey, .contentTypeKey, .tagNamesKey
+        .fileSizeKey, .creationDateKey, .contentModificationDateKey, .contentTypeKey, .tagNamesKey, .addedToDirectoryDateKey
     ]
 
     static func list(directory: URL, includeHidden: Bool) throws -> [FileItem] {
@@ -63,7 +63,7 @@ enum FileSystemService {
         return items
     }
 
-    static func makeItem(url: URL, includeHidden: Bool) -> FileItem? {
+    static func makeItem(url: URL, includeHidden: Bool, countFolder: Bool = true) -> FileItem? {
         let values = try? url.resourceValues(forKeys: Set(resourceKeys))
         let isDir = values?.isDirectory ?? false
         let isPackage = values?.isPackage ?? false
@@ -78,9 +78,11 @@ enum FileSystemService {
         let tags = values?.tagNames ?? []
         let name = url.lastPathComponent
         var childCount: Int? = nil
-        if kind == .folder {
+        if kind == .folder && countFolder {
             childCount = countChildren(of: url, includeHidden: includeHidden)
         }
+        var finderInfo = [UInt8](repeating: 0, count: 32)
+        let hasIcon = getxattr(url.path, "com.apple.FinderInfo", &finderInfo, 32, 0, XATTR_NOFOLLOW) == 32 && finderInfo[8] & 4 != 0
         return FileItem(
             id: url.standardizedFileURL.path,
             name: name,
@@ -94,7 +96,7 @@ enum FileSystemService {
             tags: tags,
             isHidden: rawHidden,
             demoNodeID: nil,
-            isPackage: isPackage
+            isPackage: isPackage, customIcon: hasIcon
         )
     }
 
@@ -132,8 +134,8 @@ enum FileSystemService {
         if isDir { return .folder }
         if let ct = contentType {
             if ct.conforms(to: .image) { return .image }
-            if ct.conforms(to: .movie) || ct.conforms(to: .video) || ct.conforms(to: .audiovisualContent) { return .video }
             if ct.conforms(to: .audio) { return .audio }
+            if ct.conforms(to: .movie) || ct.conforms(to: .video) || ct.conforms(to: .audiovisualContent) { return .video }
             if ct.conforms(to: .pdf) { return .pdf }
             if ct.conforms(to: .font) { return .font }
             if ct.conforms(to: .archive) { return .archive }
@@ -197,6 +199,14 @@ enum FileSystemService {
         return dest
     }
 
+    static func makeAlias(for url: URL) throws -> URL {
+        let name = url.deletingPathExtension().lastPathComponent + " alias"
+        let destination = uniqueURL(for: name, in: url.deletingLastPathComponent())
+        let bookmark = try url.bookmarkData(options: .suitableForBookmarkFile, includingResourceValuesForKeys: nil, relativeTo: nil)
+        try URL.writeBookmarkData(bookmark, to: destination)
+        return destination
+    }
+
     static func trash(_ url: URL) throws -> URL {
         var resulting: NSURL?
         try FileManager.default.trashItem(at: url, resultingItemURL: &resulting)
@@ -212,15 +222,17 @@ enum FileSystemService {
     /// Returns false for a drop back into the source folder, before any
     /// collision naming or filesystem mutation can occur.
     static func performDrop(_ source: URL, into destination: URL, move: Bool) throws -> Bool {
-        if isSameDropFolder(source, destination: destination) { return false }
+        try transfer(source, into: destination, move: move) != nil
+    }
+
+    static func transfer(_ source: URL, into destination: URL, move: Bool) throws -> URL? {
+        if isSameDropFolder(source, destination: destination) { return nil }
         let src = source.standardizedFileURL.resolvingSymlinksInPath().path
         let dest = destination.standardizedFileURL.resolvingSymlinksInPath().path
         guard dest != src, !dest.hasPrefix(src + "/") else {
             throw FileSystemError.generic("An item cannot be dropped inside itself.")
         }
-        if move { _ = try moveItem(source, into: destination) }
-        else { _ = try copyItem(source, into: destination) }
-        return true
+        return try move ? moveItem(source, into: destination) : copyItem(source, into: destination)
     }
 
     static func copyItem(_ url: URL, into directory: URL) throws -> URL {
@@ -251,6 +263,27 @@ enum FileSystemService {
         p.waitUntilExit()
         guard p.terminationStatus == 0 else { throw FileSystemError.generic("Compression failed.") }
         return zipURL
+    }
+
+    static func extractZip(_ archive: URL) throws -> URL {
+        guard archive.pathExtension.lowercased() == "zip" else {
+            throw FileSystemError.generic("Only ZIP archives are supported.")
+        }
+        let destination = uniqueURL(for: archive.deletingPathExtension().lastPathComponent,
+                                    in: archive.deletingLastPathComponent(), isDirectory: true)
+        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: false)
+        do {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
+            process.arguments = ["-x", "-k", archive.path, destination.path]
+            try process.run()
+            process.waitUntilExit()
+            guard process.terminationStatus == 0 else { throw FileSystemError.generic("Couldn’t extract the ZIP archive.") }
+            return destination
+        } catch {
+            try? FileManager.default.removeItem(at: destination)
+            throw error
+        }
     }
 
     static func sha256(of url: URL) -> String? {

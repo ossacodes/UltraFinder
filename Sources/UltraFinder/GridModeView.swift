@@ -7,12 +7,13 @@ struct GridModeView: View {
     @EnvironmentObject private var state: AppState
     let paneWidth: CGFloat
 
-    private let cellWidth: CGFloat = Theme.gridCellWidth
-    private let cellHeight: CGFloat = Theme.gridCellHeight
+    private var cellWidth: CGFloat { state.layout.iconSize + 48 }
+    private var cellHeight: CGFloat { state.layout.iconSize + 36 + max(0, state.layout.textSize - 13) * 2 }
 
-    private var columns: Int { Theme.gridColumns(for: paneWidth - 16) }
-    private var pitch: CGFloat { Theme.gridPitch(for: paneWidth - 16) }
-    private var startX: CGFloat { Theme.gridStartX(for: paneWidth - 16) }
+    private var usableWidth: CGFloat { max(cellWidth, paneWidth - 16) }
+    private var columns: Int { max(1, Int((usableWidth + state.layout.spacing) / (cellWidth + state.layout.spacing))) }
+    private var pitch: CGFloat { columns > 1 ? (usableWidth - cellWidth) / CGFloat(columns - 1) : cellWidth }
+    private var startX: CGFloat { 24 }
 
     var body: some View {
         GeometryReader { geometry in
@@ -21,14 +22,14 @@ struct GridModeView: View {
                 LazyVStack(alignment: .leading, spacing: 0) {
                     ForEach(state.groupedSections) { section in
                         Section {
-                            ForEach(section.rows(columns: columns), id: \.first?.id) { row in
+                            ForEach(section.rows(columns: columns).filter { _ in !state.collapsedGroups.contains(section.title) }, id: \.first?.id) { row in
                                 gridRow(row)
                                     .frame(height: row.endIndex == section.items.endIndex
-                                           ? Theme.gridSectionPitch - Theme.gridFolderOffset
-                                           : Theme.gridRowPitch, alignment: .top)
+                                           ? cellHeight + 18
+                                           : cellHeight + 10 + state.layout.spacing / 2, alignment: .top)
                             }
                         } header: {
-                            sectionHeader(section)
+                            if !section.title.isEmpty { sectionHeader(section) }
                         }
                     }
                 }
@@ -57,7 +58,7 @@ struct GridModeView: View {
                     }
                 }
             }
-            .onChange(of: paneWidth) { _, _ in
+            .onChange(of: columns) { _, _ in
                 state.setGridColumnCount(columns)
             }
         }
@@ -66,7 +67,16 @@ struct GridModeView: View {
 
     private func sectionHeader(_ section: GridSection) -> some View {
         ZStack(alignment: .topLeading) {
-            Text(section.bucket.rawValue)
+            Button { state.toggleStack(section.title) } label: {
+                HStack(spacing: 7) {
+                    Text(section.title)
+                    if state.collapsedGroups.contains(section.title) {
+                        Text("\(section.items.count)").font(.caption).foregroundStyle(.secondary)
+                    }
+                    Image(systemName: state.collapsedGroups.contains(section.title) ? "chevron.right" : "chevron.down")
+                        .font(.system(size: 10, weight: .semibold)).foregroundStyle(.secondary)
+                }
+            }.buttonStyle(.plain)
                 .font(Theme.font(Theme.gridHeadingFontSize, .semibold))
                 .kerning(0.24)
                 .foregroundColor(Theme.sectionText)
@@ -75,16 +85,16 @@ struct GridModeView: View {
             Rectangle()
                 .fill(LinearGradient(colors: [Color.white.opacity(0.082), Color.white.opacity(0.066), Color.white.opacity(0.054)],
                                      startPoint: .leading, endPoint: .trailing))
-                .frame(width: Theme.gridDividerWidth(for: paneWidth), height: 1)
+                .frame(width: Theme.gridDividerWidth(for: usableWidth), height: 1)
                 .offset(x: startX, y: Theme.gridDividerOffset)
         }
-        .frame(width: paneWidth, height: Theme.gridFolderOffset, alignment: .topLeading)
+        .frame(width: usableWidth, height: Theme.gridFolderOffset, alignment: .topLeading)
     }
 
     private func gridRow(_ row: ArraySlice<FileItem>) -> some View {
         HStack(alignment: .top, spacing: pitch - cellWidth) {
             ForEach(row) { item in
-                GridCellView(item: item, selected: state.selection.contains(item.id),
+                GridCellView(item: item, layout: state.layout, selected: state.selection.contains(item.id),
                              showCounts: state.showCounts, countText: item.countText,
                              sizeLabel: item.isFolder ? "" : item.sizeText)
                     .equatable()
@@ -92,8 +102,8 @@ struct GridModeView: View {
                     .id(item.id)
             }
         }
-        .padding(.leading, startX - (cellWidth - Theme.gridColumnWidth) / 2)
-        .frame(width: paneWidth, alignment: .leading)
+        .padding(.leading, columns == 1 ? max(0, (usableWidth - cellWidth) / 2) : 0)
+        .frame(width: usableWidth, alignment: .leading)
     }
 }
 
@@ -112,6 +122,7 @@ extension GridSection {
 /// only the affected cell(s), not the whole folder's worth of Canvas icons.
 struct GridCellView: View, Equatable {
     let item: FileItem
+    let layout: ViewOptions
     let selected: Bool
     let showCounts: Bool
     let countText: String?
@@ -121,7 +132,7 @@ struct GridCellView: View, Equatable {
     @State private var hovered = false
 
     static func == (lhs: GridCellView, rhs: GridCellView) -> Bool {
-        lhs.item == rhs.item
+        lhs.item == rhs.item && lhs.layout == rhs.layout
             && lhs.selected == rhs.selected
             && lhs.showCounts == rhs.showCounts
             && lhs.countText == rhs.countText
@@ -129,8 +140,9 @@ struct GridCellView: View, Equatable {
     }
 
     var body: some View {
-        let cellWidth = Theme.gridCellWidth
-        let cellHeight = Theme.gridCellHeight
+        let cellWidth = layout.iconSize + 48
+        let cellHeight = layout.iconSize + 36 + max(0, layout.textSize - 13) * 2
+        let iconHeight = layout.iconSize * 0.835
         let isHovered = hovered && !selected
 
         return ZStack(alignment: .top) {
@@ -142,16 +154,16 @@ struct GridCellView: View, Equatable {
                         RoundedRectangle(cornerRadius: 12, style: .continuous)
                             .strokeBorder(selected ? Theme.accent.opacity(0.75) : Color.white.opacity(0.10), lineWidth: 1)
                     )
-                    .frame(width: 92, height: 74)
+                    .frame(width: layout.iconSize + 20, height: iconHeight + 14)
                     .offset(y: -5)
             }
 
-            ItemVisual(item: item, folderWidth: Theme.gridColumnWidth, glyphSize: 52)
-                .frame(width: 96, height: 60, alignment: .bottom)
+            ItemVisual(item: item, folderWidth: layout.iconSize, glyphSize: layout.iconSize * 0.72)
+                .frame(width: layout.iconSize + 24, height: iconHeight, alignment: .bottom)
 
             // Name
             Text(item.name)
-                .font(Theme.font(13, .regular))
+                .font(Theme.font(layout.textSize, .regular))
                 .kerning(0.15)
                 .foregroundColor(selected ? Color.white : Theme.itemLabel)
                 .lineLimit(1)
@@ -163,7 +175,7 @@ struct GridCellView: View, Equatable {
                         .fill(selected ? Theme.accent : Color.clear)
                 )
                 .frame(width: cellWidth, alignment: .center)
-                .offset(y: 66)
+                .offset(y: iconHeight + 6)
 
             // Count (folders) or kind
             if let count = countText, showCounts {
@@ -173,14 +185,14 @@ struct GridCellView: View, Equatable {
                     .foregroundColor(selected ? Color.white.opacity(0.85) : Theme.countBlue)
                     .lineLimit(1)
                     .frame(width: cellWidth, alignment: .center)
-                    .offset(y: 84)
+                    .offset(y: iconHeight + layout.textSize + 11)
             } else if item.kind != .folder {
                 Text(sizeLabel)
                     .font(Theme.font(11, .regular))
                     .foregroundColor(Color.white.opacity(0.62))
                     .lineLimit(1)
                     .frame(width: cellWidth, alignment: .center)
-                    .offset(y: 84)
+                    .offset(y: iconHeight + layout.textSize + 11)
             }
         }
         .frame(width: cellWidth, height: cellHeight, alignment: .top)
@@ -226,10 +238,72 @@ struct ItemContextMenu: View {
             prepare()
             state.quickLook = QuickLookPayload(item: item)
         }
+        if state.mode == .live, let url = item.url {
+            let targets = state.selection.contains(item.id) ? state.selectedItems : [item]
+            let urls = targets.compactMap(\.url)
+            if state.inTrash { Button("Put Back") { state.putBack(url) } }
+            if item.isFolder {
+                Button("Open in New Tab") { state.newTab(); state.openLiveFolder(url) }
+                Button("Open in New Window") { AppDelegate.shared.newWindow(at: url) }
+                Button("Add to Favourites") { state.pinFolder(url) }
+            }
+            if url.pathExtension.lowercased() == "zip" {
+                Button("Extract ZIP") {
+                    Task {
+                        do {
+                            let result = try await Task.detached(priority: .userInitiated) {
+                                try FileSystemService.extractZip(url)
+                            }.value
+                            state.recordMoves(created: [result])
+                            state.refreshAfterDrop()
+                            state.showToast("Extracted to “\(result.lastPathComponent)”")
+                        } catch {
+                            state.showToast(error.localizedDescription, symbol: "exclamationmark.triangle.fill")
+                        }
+                    }
+                }
+            }
+            if targets.count > 1 && !state.isDeepSearchResult {
+                Button("New Folder with Selection") { prepare(); state.groupSelection() }
+            }
+            QuickActionsMenu(items: targets)
+            Button { state.itemEditor = .tags(urls) } label: { Label("Tags…", systemImage: "tag") }
+            if urls.count == 1 {
+                Button { state.itemEditor = .icon(url) } label: { Label("Customize Icon…", systemImage: "paintpalette") }
+            }
+            ShareLink(items: urls) {
+                Label("Share", systemImage: "square.and.arrow.up")
+            }
+            if !item.isFolder {
+                Menu("Open With") {
+                    let apps = NSWorkspace.shared.urlsForApplications(toOpen: url)
+                    ForEach(apps, id: \.self) { app in
+                        Button(FileManager.default.displayName(atPath: app.path)) {
+                            NSWorkspace.shared.open([url], withApplicationAt: app, configuration: NSWorkspace.OpenConfiguration())
+                        }
+                    }
+                    DefaultAppMenu(url: url)
+                    if apps.isEmpty {
+                        Text("No applications found")
+                    }
+                }
+            }
+            Button("Make Alias") {
+                do {
+                    let alias = try FileSystemService.makeAlias(for: url)
+                    state.recordMoves(created: [alias])
+                    state.refreshAfterDrop()
+                    state.showToast("Alias created")
+                } catch {
+                    state.showToast("Couldn’t create alias: \(error.localizedDescription)", symbol: "exclamationmark.triangle.fill")
+                }
+            }
+        }
         Divider()
-        Button("Rename…") {
-            prepare()
-            state.activeSheet = .rename(item)
+        if state.mode == .live && state.selection.contains(item.id) && state.selection.count > 1 {
+            Button("Rename \(state.selection.count) Items…") { state.batchRename = state.selectedItems.compactMap(\.url) }
+        } else {
+            Button("Rename…") { prepare(); state.activeSheet = .rename(item) }
         }
         Button("Duplicate") {
             prepare()

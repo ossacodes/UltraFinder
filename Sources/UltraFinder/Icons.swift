@@ -571,7 +571,11 @@ struct ItemVisual: View {
 
     var body: some View {
         Group {
-        if item.kind == .application, let url = item.url {
+        if item.customIcon, let url = item.url {
+            let side = item.isFolder ? folderWidth : glyphSize
+            Image(nsImage: NSWorkspace.shared.icon(forFile: url.path))
+                .resizable().scaledToFit().frame(width: side, height: side)
+        } else if item.kind == .application, let url = item.url {
             InstalledAppIcon(url: url, size: glyphSize)
         } else if item.kind == .folder {
             FolderIconView(width: folderWidth, height: folderWidth * 102 / 124)
@@ -584,6 +588,14 @@ struct ItemVisual: View {
         }
         }
         .modifier(HiddenItemFinish(isHidden: item.isHidden))
+        .overlay(alignment: .topTrailing) {
+            HStack(spacing: -3) {
+                ForEach(item.tags.prefix(3), id: \.self) { tag in
+                    Circle().fill(TagPalette.color(for: tag)).frame(width: 11, height: 11)
+                        .overlay(Circle().stroke(.black.opacity(0.38), lineWidth: 1))
+                }
+            }.allowsHitTesting(false)
+        }
     }
 }
 
@@ -594,7 +606,11 @@ struct ItemMiniIcon: View {
 
     var body: some View {
         Group {
-        if item.kind == .application, let url = item.url {
+        if item.customIcon, let url = item.url {
+            let side = size
+            Image(nsImage: NSWorkspace.shared.icon(forFile: url.path))
+                .resizable().scaledToFit().frame(width: side, height: side)
+        } else if item.kind == .application, let url = item.url {
             InstalledAppIcon(url: url, size: size)
         } else if item.kind == .folder {
             FolderIconView(width: size, height: size * 102 / 124).shadow(color: .black.opacity(0.25), radius: 2, y: 1.5)

@@ -1,12 +1,13 @@
 import SwiftUI
+import CoreServices
 import AppKit
 import Combine
 import CryptoKit
 
 struct GridSection: Identifiable {
-    let bucket: DateBucket
+    let title: String
     var items: [FileItem]
-    var id: String { bucket.rawValue }
+    var id: String { title }
 }
 
 struct Breadcrumb: Identifiable, Hashable {
@@ -15,6 +16,15 @@ struct Breadcrumb: Identifiable, Hashable {
     let demoNodeID: UUID?
     let url: URL?
     let isRoot: Bool
+}
+
+struct BrowserTab: Identifiable {
+    let id: UUID
+    var entry: HistoryEntry
+    var history: [HistoryEntry]
+    var historyIndex: Int
+    var search: FolderSearch?
+    var view: ViewMode?
 }
 
 @MainActor
@@ -33,8 +43,19 @@ final class AppState: ObservableObject {
     @Published var loadError: String?
     @Published var history: [HistoryEntry] = []
     @Published var historyIndex: Int = -1
+    @Published var tabs: [BrowserTab] = []
+    @Published var activeTabID: UUID?
+    @Published var pinnedFolderPaths: [String] = UserDefaults.standard.stringArray(forKey: "uf.pinnedFolders") ?? [] {
+        didSet { UserDefaults.standard.set(pinnedFolderPaths, forKey: "uf.pinnedFolders") }
+    }
 
     // MARK: View options
+    @Published var layout = ViewOptions()
+    var layoutPath: String?
+    var expanded = [String:[FileItem]]()
+    var listDepth = [String:Int]()
+    @Published var showViewOptions = false
+    @Published var itemEditor: ItemEditor?
     @Published var viewMode: ViewMode
     @Published var sortField: SortField
     @Published var sortAscending: Bool
@@ -53,13 +74,29 @@ final class AppState: ObservableObject {
     @Published var deepSearchResults: [FileItem] = []
     @Published var isDeepSearching: Bool = false
     @Published var searchFocusToken = UUID()
+    @Published var searchKind: FileKind? = nil
+    @Published var rules = SearchRules()
+    @Published var recents = false
+    @Published var searchLabel = ""
+    @Published var savedSearches = (try? JSONDecoder().decode([FolderSearch].self, from: UserDefaults.standard.data(forKey: "uf.smart") ?? Data())) ?? [] {
+        didSet { UserDefaults.standard.set(try? JSONEncoder().encode(savedSearches), forKey: "uf.smart") }
+    }
+    let indexedFiles = IndexedFiles()
+    var hasQuery: Bool { !effectiveQuery.isEmpty || searchKind != nil || rules.hasFilter || recents }
     private var deepSearchTask: Task<Void, Never>?
 
     // MARK: Selection & overlays
     @Published var selection: Set<String> = []
     @Published var lastSelectedID: String?
     @Published var scrollTarget: String?
+    @Published var collapsedGroups = Set<String>()
+    var typePrefix = ""
+    var lastTypeDate = Date.distantPast
     @Published var quickLook: QuickLookPayload?
+    @Published var batchRename: [URL]?
+    @Published var fileHistory = [UndoRecord]()
+    @Published var redoHistory = [RedoRecord]()
+    @Published var showSidebar = true
     @Published var activeSheet: ActiveSheet?
     @Published var showCommandPalette: Bool = false
     @Published var toast: ToastMessage?
@@ -69,7 +106,27 @@ final class AppState: ObservableObject {
 
     // MARK: Private
     let homeURL: URL = FileManager.default.homeDirectoryForCurrentUser
-    let fileDragSource = FileDragSource()
+    static let sessionSource = FileDragSource()
+    var fileDragSource: FileDragSource { Self.sessionSource }
+    @Published var customTags = UserDefaults.standard.stringArray(forKey: "uf.tags") ?? [String]() {
+        didSet { UserDefaults.standard.set(customTags, forKey: "uf.tags") }
+    }
+    var sidebarTags: [String] {
+        let colors = ["Red","Orange","Yellow","Green","Blue","Purple","Gray"]
+        return colors + Set(customTags + items.flatMap(\.tags)).subtracting(colors).sorted()
+    }
+    func syncLibrary() {
+        pinnedFolderPaths = defaults.stringArray(forKey: "uf.pinnedFolders") ?? []
+        customTags = defaults.stringArray(forKey: "uf.tags") ?? []
+        savedSearches = (try? JSONDecoder().decode([FolderSearch].self, from: defaults.data(forKey: "uf.smart") ?? Data())) ?? []
+    }
+    func stopBrowsing() {
+        deepSearchTask?.cancel()
+        indexedFiles.stop()
+        liveMonitor.stop()
+        liveRefreshTask?.cancel()
+        loadGeneration += 1
+    }
     private let liveMonitor = LiveFolderMonitor()
     private var liveRefreshTask: Task<Void, Never>?
     private var loadGeneration = 0
@@ -83,9 +140,8 @@ final class AppState: ObservableObject {
 
     // MARK: Init
 
-    private init() {
+    init(arguments: [String] = CommandLine.arguments) {
         let d = UserDefaults.standard
-        let arguments = CommandLine.arguments
         func argValue(_ prefix: String) -> String? {
             arguments.first(where: { $0.hasPrefix(prefix) })?.dropFirst(prefix.count).description
         }
@@ -102,17 +158,21 @@ final class AppState: ObservableObject {
         showCounts = d.object(forKey: "uf.showCounts") as? Bool ?? true
         searchScope = d.string(forKey: "uf.searchScope").flatMap(SearchScope.init(rawValue:)) ?? .folder
         demoRoots = DemoLibrary.makeRoots()
+        if startMode == .demo && searchScope == .mac { searchScope = .folder }
         showInspector = arguments.contains("--inspector")
         if arguments.contains("--hidden") { showHiddenFiles = true }
 
-        bootstrapNavigation()
-
         if let path = argValue("--open-live=") {
-            if mode != .live { setMode(.live) }
-            openLiveFolder(URL(fileURLWithPath: path, isDirectory: true))
+            mode = .live
+            liveURL = URL(fileURLWithPath: path, isDirectory: true).standardizedFileURL
+            currentLocation = SidebarLocation.matching(url: liveURL!, home: homeURL) ?? .home
         }
+        bootstrapNavigation()
         if let folder = argValue("--open-demo=") { openDemoFolder(named: folder, recordHistory: true) }
         if let name = argValue("--select=") { pendingSelectName = name; selectByName(name) }
+        if let text = argValue("--spotlight=") {
+            openSearch(FolderSearch(name: "", text: text))
+        }
         if let text = argValue("--search=") {
             isSearchActive = true
             if text.hasPrefix("deep:") { searchScope = .deep; setSearchText(String(text.dropFirst(5))) }
@@ -135,12 +195,15 @@ final class AppState: ObservableObject {
     }
 
     private func bootstrapNavigation() {
-        liveURL = currentLocation.liveURL(home: homeURL)
+        liveURL = liveURL ?? currentLocation.liveURL(home: homeURL)
         demoFolderID = nil
         history = []
         historyIndex = -1
         loadCurrent()
         pushHistory()
+        let tab = BrowserTab(id: UUID(), entry: makeCurrentEntry(), history: history, historyIndex: historyIndex)
+        tabs = [tab]
+        activeTabID = tab.id
     }
 
     // MARK: Persistence helpers
@@ -181,7 +244,7 @@ final class AppState: ObservableObject {
     }
 
     var isDeepSearchResult: Bool {
-        isSearchActive && !effectiveQuery.isEmpty && searchScope == .deep
+        isSearchActive && hasQuery && searchScope != .folder
     }
 
     var sourceItems: [FileItem] {
@@ -191,6 +254,8 @@ final class AppState: ObservableObject {
     private func computeFilteredItems() -> [FileItem] {
         var list = sourceItems
         if !showHiddenFiles { list = list.filter { !$0.isHidden } }
+        if isSearchActive && rules.hasFilter { list = list.filter { rules.matches($0) } }
+        if isSearchActive, let searchKind { list = list.filter { $0.kind == searchKind } }
         if !effectiveQuery.isEmpty && !isDeepSearchResult {
             let q = effectiveQuery
             list = list.filter { $0.name.localizedCaseInsensitiveContains(q) || $0.kind.label.localizedCaseInsensitiveContains(q) }
@@ -205,20 +270,11 @@ final class AppState: ObservableObject {
     func refreshDerived() {
         let filtered = computeFilteredItems()
         filteredItems = filtered
-        flatSortedItems = sortItems(filtered)
-
-        let now = Date()
-        var buckets: [DateBucket: [FileItem]] = [:]
-        for item in filtered {
-            let bucket = DateBucket.bucket(for: item.modifiedAt, now: now)
-            buckets[bucket, default: []].append(item)
-        }
-        groupedSections = DateBucket.allCases.compactMap { bucket in
-            guard let list = buckets[bucket], !list.isEmpty else { return nil }
-            return GridSection(bucket: bucket, items: sortItems(list))
-        }
-
-        itemByID = Dictionary(filtered.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let sorted = recents ? filtered : sortItems(filtered)
+        flatSortedItems = viewMode == .list && !isSearchActive && !expanded.isEmpty ? outline(sorted) : sorted
+        if expanded.isEmpty || isSearchActive { listDepth = [:] }
+        groupedSections = recents ? [GridSection(title: "Recents", items: sorted)] : layout.group.sections(sorted)
+        itemByID = Dictionary(flatSortedItems.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         flatRank = Dictionary(flatSortedItems.enumerated().map { ($0.element.id, $0.offset) }, uniquingKeysWith: min)
         gridRank = Dictionary(groupedSections.flatMap { $0.items }.enumerated().map { ($0.element.id, $0.offset) }, uniquingKeysWith: min)
         breadcrumbs = computeBreadcrumbs()
@@ -252,12 +308,15 @@ final class AppState: ObservableObject {
     }
 
     func sortItems(_ list: [FileItem]) -> [FileItem] {
-        list.sorted { compare($0, $1) == .orderedAscending }
+        list.sorted {
+            if layout.foldersFirst && $0.isFolder != $1.isFolder { return $0.isFolder }
+            return compare($0, $1) == .orderedAscending
+        }
     }
 
     /// Order used for keyboard navigation and cmd-click range selection.
     var orderedItems: [FileItem] {
-        viewMode == .grid ? groupedSections.flatMap { $0.items } : flatSortedItems
+        viewMode == .grid ? groupedSections.filter { !collapsedGroups.contains($0.title) }.flatMap { $0.items } : flatSortedItems
     }
 
     var selectedItems: [FileItem] {
@@ -285,6 +344,7 @@ final class AppState: ObservableObject {
             return "\(sel.count) of \(count) \(itemWord) selected\(sizeText)"
         }
         var text = "\(count) \(itemWord)"
+        if isDeepSearchResult && count >= 1000 { text = "First 1,000 matches" }
         if isDeepSearchResult && isDeepSearching { text = "Searching…" }
         if let cachedVolumeSummary {
             text += " · \(cachedVolumeSummary)"
@@ -381,6 +441,9 @@ final class AppState: ObservableObject {
     // MARK: Loading
 
     func loadCurrent() {
+        expanded = [:]
+        collapsedGroups.removeAll()
+        restoreView()
         liveMonitor.stop()
         liveRefreshTask?.cancel()
         liveRefreshTask = nil
@@ -408,7 +471,6 @@ final class AppState: ObservableObject {
                 refreshDerived()
                 return
             }
-            let folder = demoFolderID.flatMap { DemoTree.find($0, in: root) } ?? root
             if demoFolderID != nil && DemoTree.find(demoFolderID!, in: root) == nil { demoFolderID = nil }
             let effectiveFolder = demoFolderID.flatMap { DemoTree.find($0, in: root) } ?? root
             displayTitle = effectiveFolder.name
@@ -428,7 +490,7 @@ final class AppState: ObservableObject {
                 return
             }
             let folderName = url.lastPathComponent.isEmpty ? url.path : url.lastPathComponent
-            displayTitle = folderName
+            displayTitle = inTrash ? "Trash" : folderName
             isLoading = true
             items = []
             selection = []
@@ -446,8 +508,9 @@ final class AppState: ObservableObject {
                 switch result {
                 case .success(let list):
                     self.items = list
+                    self.readOpenedDates()
                     let title = url.lastPathComponent.isEmpty ? url.path : url.lastPathComponent
-                    self.displayTitle = title
+                    self.displayTitle = self.inTrash ? "Trash" : title
                     self.pruneSelection()
                     self.refreshDerived()
                     if let name = self.pendingSelectName { self.pendingSelectName = nil; self.selectByName(name) }
@@ -475,24 +538,42 @@ final class AppState: ObservableObject {
         guard mode == .live, liveURL == url, loadGeneration == generation,
               !isLoading, liveRefreshTask == nil else { return }
         let includeHidden = showHiddenFiles
+        let openRows = viewMode == .list ? flatSortedItems.filter { expanded[$0.id] != nil } : []
         liveRefreshTask = Task { [weak self] in
             // Coalesce bursts from Finder and file copy operations.
             do { try await Task.sleep(nanoseconds: 200_000_000) }
             catch { return }
-            let result = await Task.detached(priority: .utility) {
-                Result { try FileSystemService.list(directory: url, includeHidden: includeHidden) }
+            let (result, children) = await Task.detached(priority: .utility) {
+                var children = [String:[FileItem]]()
+                for item in openRows {
+                    if let folder = item.url {
+                        children[item.id] = try? FileSystemService.list(directory: folder, includeHidden: includeHidden)
+                    }
+                }
+                return (Result { try FileSystemService.list(directory: url, includeHidden: includeHidden) },children)
             }.value
             guard let self, !Task.isCancelled, self.mode == .live,
                   self.liveURL == url, self.loadGeneration == generation else { return }
             self.liveRefreshTask = nil
             if case .success(let list) = result {
                 // Directory enumeration order can vary between reads.
-                let previous = Dictionary(self.items.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+                let previous = Dictionary(self.items.map { item -> (String,FileItem) in
+                    var previous = item
+                    previous.lastOpenedAt = nil
+                    return (item.id, previous)
+                }, uniquingKeysWith: { first, _ in first })
                 let updated = Dictionary(list.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-                guard previous != updated else { return }
+                if self.isDeepSearchResult && self.searchScope == .deep { self.runDeepSearch() }
+                var rowsChanged = false
+                for item in openRows where self.expanded[item.id] != nil && self.expanded[item.id] != children[item.id] {
+                    self.expanded[item.id] = children[item.id]
+                    rowsChanged = true
+                }
+                guard previous != updated || rowsChanged else { return }
                 self.items = list
-                self.pruneSelection()
+                self.readOpenedDates()
                 self.refreshDerived()
+                self.selection.formIntersection(Set(self.orderedItems.map(\.id)))
             }
         }
     }
@@ -513,6 +594,47 @@ final class AppState: ObservableObject {
     }
 
     // MARK: History
+
+    private func saveActiveTab() {
+        guard let index = tabs.firstIndex(where: { $0.id == activeTabID }) else { return }
+        tabs[index].entry = makeCurrentEntry()
+        tabs[index].history = history
+        tabs[index].historyIndex = historyIndex
+        tabs[index].view = viewMode
+        tabs[index].search = isSearchActive ? activeSearch : nil
+    }
+
+    func newTab() {
+        saveActiveTab()
+        let entry = makeCurrentEntry()
+        let tab = BrowserTab(id: UUID(), entry: entry, history: [entry], historyIndex: 0)
+        tabs.append(tab)
+        activeTabID = tab.id
+        history = tab.history
+        historyIndex = 0
+        apply(entry)
+    }
+
+    func selectTab(_ id: UUID) {
+        guard id != activeTabID, let index = tabs.firstIndex(where: { $0.id == id }) else { return }
+        saveActiveTab()
+        let tab = tabs[index]
+        activeTabID = id
+        history = tab.history
+        historyIndex = tab.historyIndex
+        if let view = tab.view { viewMode = view }
+        apply(tab.entry)
+        if let search = tab.search { openSearch(search, navigate: false) }
+    }
+
+    func closeTab(_ id: UUID) {
+        guard tabs.count > 1, let index = tabs.firstIndex(where: { $0.id == id }) else { return }
+        if activeTabID == id {
+            let next = tabs[index == 0 ? 1 : index - 1].id
+            selectTab(next)
+        }
+        tabs.removeAll { $0.id == id }
+    }
 
     private func makeCurrentEntry() -> HistoryEntry {
         let nodeID: UUID?
@@ -541,9 +663,7 @@ final class AppState: ObservableObject {
         currentLocation = entry.location
         demoFolderID = entry.demoNodeID
         liveURL = entry.liveURL ?? entry.location.liveURL(home: homeURL)
-        searchText = ""
-        deepSearchResults = []
-        isSearchActive = false
+        clearSearchState()
         showCommandPalette = false
         loadCurrent()
         persist()
@@ -569,6 +689,7 @@ final class AppState: ObservableObject {
     func selectLocation(_ location: SidebarLocation, recordHistory: Bool = true) {
         if currentLocation == location && demoFolderID == nil &&
             (mode == .demo || liveURL == location.liveURL(home: homeURL) || location.isVirtual) {
+            clearSearchState()
             loadCurrent()
             return
         }
@@ -582,6 +703,7 @@ final class AppState: ObservableObject {
 
     func setMode(_ newMode: DataMode) {
         guard newMode != mode else { return }
+        if newMode == .demo && searchScope == .mac { searchScope = .folder }
         mode = newMode
         demoFolderID = nil
         liveURL = currentLocation.liveURL(home: homeURL)
@@ -616,10 +738,23 @@ final class AppState: ObservableObject {
         liveURL = standardized
         if let match = SidebarLocation.matching(url: standardized, home: homeURL) {
             currentLocation = match
+        } else if currentLocation.isVirtual {
+            currentLocation = .home
         }
         clearSearchState()
         loadCurrent()
         if recordHistory { pushHistory() }
+    }
+
+    func pinFolder(_ url: URL) {
+        let path = url.standardizedFileURL.path
+        guard !pinnedFolderPaths.contains(path) else { return }
+        pinnedFolderPaths.append(path)
+        showToast("Added to Favourites")
+    }
+
+    func unpinFolder(_ url: URL) {
+        pinnedFolderPaths.removeAll { $0 == url.standardizedFileURL.path }
     }
 
     func open(_ item: FileItem) {
@@ -799,7 +934,7 @@ final class AppState: ObservableObject {
     }
 
     func selectAll() {
-        selection = Set(filteredItems.map(\.id))
+        selection = Set(orderedItems.map(\.id))
         lastSelectedID = orderedItems.last?.id
     }
 
@@ -845,11 +980,16 @@ final class AppState: ObservableObject {
     // MARK: Search
 
     func clearSearchState() {
+        indexedFiles.stop()
+        rules = SearchRules()
+        recents = false
+        searchLabel = ""
         deepSearchTask?.cancel()
         searchText = ""
         deepSearchResults = []
         isDeepSearching = false
         isSearchActive = false
+        searchKind = nil
         refreshDerived()
     }
 
@@ -866,37 +1006,53 @@ final class AppState: ObservableObject {
     func setSearchText(_ text: String) {
         if searchText == text { return }
         searchText = text
-        if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            deepSearchTask?.cancel()
-            deepSearchResults = []
-            isDeepSearching = false
-            refreshDerived()
-            return
-        }
-        refreshDerived()
-        if searchScope == .deep { runDeepSearch() }
+        updateSearch()
     }
 
     func setSearchScope(_ scope: SearchScope) {
         guard scope != searchScope else { return }
         searchScope = scope
+        if scope != .mac { recents = false; rules.contents = false }
         persist()
-        if isSearchActive && !effectiveQuery.isEmpty && scope == .deep {
-            refreshDerived()
-            runDeepSearch()
-        } else if scope == .folder {
-            deepSearchTask?.cancel()
-            deepSearchResults = []
-            isDeepSearching = false
-            refreshDerived()
-        }
+        updateSearch()
+    }
+
+    func updateSearch() {
+        readOpenedDates()
+        clearSelection()
+        deepSearchTask?.cancel()
+        indexedFiles.stop()
+        deepSearchResults = []
+        isDeepSearching = isDeepSearchResult
+        refreshDerived()
+        if isDeepSearchResult { runDeepSearch() }
     }
 
     private func runDeepSearch() {
         deepSearchTask?.cancel()
+        indexedFiles.stop()
         let query = effectiveQuery
-        guard !query.isEmpty else { return }
-        if currentLocation.isVirtual { deepSearchResults = []; refreshDerived(); return }
+        guard hasQuery else { return }
+        if mode == .live && searchScope == .mac {
+            isDeepSearching = true
+            deepSearchTask = Task { [weak self] in
+                do { try await Task.sleep(for: .milliseconds(200)) } catch { return }
+                guard let self else { return }
+                let started = self.indexedFiles.start(self.activeSearch, hidden: self.showHiddenFiles) { [weak self] items in
+                    guard let self else { return }
+                    self.deepSearchResults = items
+                    self.isDeepSearching = false
+                    self.refreshDerived()
+                    self.selection.formIntersection(Set(self.filteredItems.map(\.id)))
+                }
+                if !started {
+                    self.isDeepSearching = false
+                    self.showToast("Spotlight is unavailable", symbol: "exclamationmark.triangle")
+                }
+            }
+            return
+        }
+        if currentLocation.isVirtual { isDeepSearching = false; deepSearchResults = []; refreshDerived(); return }
         if mode == .demo {
             guard let root = demoRoots[currentLocation] else { deepSearchResults = []; refreshDerived(); return }
             let baseFolder = demoFolderID.flatMap { DemoTree.find($0, in: root) } ?? root
@@ -904,9 +1060,9 @@ final class AppState: ObservableObject {
             var found: [FileItem] = []
             func walk(_ node: DemoNode) {
                 for child in node.children {
-                    if found.count >= 250 { return }
+                    if found.count >= 1000 { return }
                     if !includeHidden && child.isHidden { continue }
-                    if child.name.localizedCaseInsensitiveContains(query) {
+                    if query.isEmpty || child.name.localizedCaseInsensitiveContains(query) {
                         found.append(DemoTree.fileItem(from: child))
                     }
                     if child.isDirectory { walk(child) }
@@ -918,30 +1074,35 @@ final class AppState: ObservableObject {
             refreshDerived()
             return
         }
-        guard let base = liveURL else { deepSearchResults = []; refreshDerived(); return }
+        guard let base = liveURL else { isDeepSearching = false; deepSearchResults = []; refreshDerived(); return }
+        let filter = rules, kind = searchKind
         let includeHidden = showHiddenFiles
         isDeepSearching = true
         deepSearchResults = []
         deepSearchTask = Task { [weak self] in
-            let results: [FileItem] = await Task.detached(priority: .userInitiated) {
+            let scan = Task.detached(priority: .userInitiated) { () -> [FileItem] in
                 var found: [FileItem] = []
                 let keys: [URLResourceKey] = [.isDirectoryKey, .isRegularFileKey, .isHiddenKey, .isPackageKey, .nameKey]
                 guard let enumerator = FileManager.default.enumerator(at: base, includingPropertiesForKeys: keys,
                                                                      options: includeHidden ? [] : [.skipsHiddenFiles]) else { return found }
                 var steps = 0
-                for case let url as URL in enumerator {
+                while let url = enumerator.nextObject() as? URL {
                     steps += 1
                     if steps % 64 == 0 && Task.isCancelled { break }
-                    if found.count >= 250 { break }
+                    if found.count >= 1000 { break }
                     let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .isPackageKey])
                     if (values?.isDirectory ?? false) && (values?.isPackage ?? false) { enumerator.skipDescendants() }
                     let name = url.lastPathComponent
-                    if name.localizedCaseInsensitiveContains(query), let item = FileSystemService.makeItem(url: url, includeHidden: includeHidden) {
-                        found.append(item)
+                    if query.isEmpty || name.localizedCaseInsensitiveContains(query), var item = FileSystemService.makeItem(url: url, includeHidden: includeHidden, countFolder: false), kind == nil || item.kind == kind {
+                        if filter.days > 0, filter.dateField == .opened, let metadata = MDItemCreateWithURL(nil, url as CFURL) {
+                            item.lastOpenedAt = MDItemCopyAttribute(metadata, kMDItemLastUsedDate) as? Date
+                        }
+                        if filter.matches(item) { found.append(item) }
                     }
                 }
                 return found
-            }.value
+            }
+            let results = await withTaskCancellationHandler { await scan.value } onCancel: { scan.cancel() }
             guard let self, !Task.isCancelled else { return }
             if self.isDeepSearchResult && self.effectiveQuery == query {
                 self.deepSearchResults = results
@@ -956,6 +1117,8 @@ final class AppState: ObservableObject {
     func setViewMode(_ newMode: ViewMode) {
         guard newMode != viewMode else { return }
         withAnimation(.easeInOut(duration: 0.18)) { viewMode = newMode }
+        refreshDerived()
+        if mode == .live { rememberView() }
         persist()
     }
 
@@ -969,12 +1132,14 @@ final class AppState: ObservableObject {
             sortAscending = ascending ?? (field == .name || field == .kind)
         }
         persist()
+        rememberView()
         refreshDerived()
     }
 
     func toggleSortDirection() {
         sortAscending.toggle()
         persist()
+        rememberView()
         refreshDerived()
     }
 
@@ -1068,6 +1233,7 @@ final class AppState: ObservableObject {
             guard let dir = liveURL else { return false }
             do {
                 let url = try FileSystemService.createFolder(in: dir, named: name)
+                recordMoves(created: [url])
                 pendingSelectName = url.lastPathComponent
                 loadCurrent()
                 showToast("Created folder “\(name)”", symbol: "folder.badge.plus")
@@ -1109,6 +1275,7 @@ final class AppState: ObservableObject {
         } else if let url = item.url {
             do {
                 let newURL = try FileSystemService.rename(url, to: newName)
+                recordMoves([FileMove(from: url, to: newURL)])
                 pendingSelectName = newURL.lastPathComponent
                 loadCurrent()
                 showToast("Renamed to “\(newName)”")
@@ -1144,6 +1311,7 @@ final class AppState: ObservableObject {
                 guard let url = item.url else { continue }
                 if let dest = try? FileSystemService.duplicate(url) { newURLs.append(dest) }
             }
+            recordMoves(created: newURLs)
             pendingSelectName = newURLs.last?.lastPathComponent
             loadCurrent()
             if newURLs.isEmpty { showToast("Couldn’t duplicate the selection.", symbol: "exclamationmark.triangle.fill") }
@@ -1175,38 +1343,14 @@ final class AppState: ObservableObject {
                 self?.showToast("Put back \(count == 1 ? "item" : "\(count) items")")
             })
         } else {
-            struct Trashed { let original: URL; let trashed: URL }
-            var trashed: [Trashed] = []
-            var failed = 0
-            for item in targets {
-                guard let url = item.url else { continue }
-                do {
-                    let result = try FileSystemService.trash(url)
-                    trashed.append(Trashed(original: url, trashed: result))
-                } catch { failed += 1 }
-            }
-            loadCurrent()
-            if trashed.isEmpty {
-                showToast("Couldn’t move items to Trash.", symbol: "exclamationmark.triangle.fill")
-                return
-            }
-            let count = trashed.count
-            var message = count == 1 ? "Moved “\(trashed[0].original.lastPathComponent)” to Trash" : "Moved \(count) items to Trash"
-            if failed > 0 { message += " · \(failed) failed" }
-            showToast(message, symbol: "trash.fill", undo: { [weak self] in
-                var restored = 0
-                for t in trashed {
-                    if (try? FileSystemService.moveItem(t.trashed, into: t.original.deletingLastPathComponent())) != nil { restored += 1 }
-                }
-                self?.loadCurrent()
-                self?.showToast(restored == count ? "Put back \(restored) \(restored == 1 ? "item" : "items")" : "Restored \(restored) of \(count) items")
-            })
+            moveToBin(targets.compactMap(\.url))
         }
     }
 
     func copySelected() {
         let targets = selectedItems
         guard !targets.isEmpty else { return }
+        if mode == .live { FileClipboard.write(targets.compactMap(\.url), cut: false) }
         clipboard = ClipboardPayload(items: targets, isCut: false, sourceMode: mode,
                                      sourceDemoParentID: currentDemoFolder?.id, sourceURL: liveURL)
         showToast(targets.count == 1 ? "Copied “\(targets[0].name)”" : "Copied \(targets.count) items", symbol: "doc.on.doc.fill")
@@ -1215,17 +1359,25 @@ final class AppState: ObservableObject {
     func cutSelected() {
         let targets = selectedItems
         guard !targets.isEmpty else { return }
+        if mode == .live { FileClipboard.write(targets.compactMap(\.url), cut: true) }
         clipboard = ClipboardPayload(items: targets, isCut: true, sourceMode: mode,
                                      sourceDemoParentID: currentDemoFolder?.id, sourceURL: liveURL)
         showToast(targets.count == 1 ? "Cut “\(targets[0].name)”" : "Cut \(targets.count) items", symbol: "scissors")
     }
 
     var canPaste: Bool {
+        if mode == .live { return currentBrowsingURL != nil && NSPasteboard.general.canReadObject(forClasses:[NSURL.self], options:[.urlReadingFileURLsOnly:true]) }
         guard let clip = clipboard, !currentLocation.isVirtual else { return false }
         return clip.sourceMode == mode
     }
 
-    func paste() {
+    func paste(move: Bool = false) {
+        guard !currentLocation.isVirtual else { return }
+        if mode == .live {
+            let files = FileClipboard.read().compactMap { FileSystemService.makeItem(url:$0, includeHidden:true, countFolder:false) }
+            guard !files.isEmpty else { return }
+            clipboard = ClipboardPayload(items: files, isCut: move || FileClipboard.isCut, sourceMode:.live)
+        }
         guard let clip = clipboard, clip.sourceMode == mode else {
             if clipboard != nil { showToast("Clipboard items come from the other mode.", symbol: "info.circle.fill") }
             return
@@ -1267,15 +1419,24 @@ final class AppState: ObservableObject {
                 return
             }
             var pastedURLs: [URL] = []
+            var moves = [FileMove]()
             var failed = 0
             for item in clip.items {
                 guard let url = item.url else { continue }
                 do {
-                    let result = clip.isCut ? try FileSystemService.moveItem(url, into: dest) : try FileSystemService.copyItem(url, into: dest)
+                    let result: URL
+                    if !clip.isCut && FileSystemService.isSameDropFolder(url, destination: dest) {
+                        result = try FileSystemService.duplicate(url)
+                    } else {
+                        guard let transferred = try FileSystemService.transfer(url, into: dest, move: clip.isCut) else { continue }
+                        result = transferred
+                    }
                     pastedURLs.append(result)
+                    if clip.isCut { moves.append(FileMove(from: url, to: result)) }
                 } catch { failed += 1 }
             }
-            if clip.isCut { clipboard = nil }
+            if clip.isCut { clipboard = nil; FileClipboard.finishMove() }
+            recordMoves(moves, created: clip.isCut ? [] : pastedURLs)
             pendingSelectName = pastedURLs.last?.lastPathComponent
             loadCurrent()
             if pastedURLs.isEmpty {
@@ -1305,6 +1466,7 @@ final class AppState: ObservableObject {
             let urls = targets.compactMap(\.url)
             do {
                 let zip = try FileSystemService.compress(urls, in: dir)
+                recordMoves(created: [zip])
                 pendingSelectName = zip.lastPathComponent
                 loadCurrent()
                 showToast("Compressed into “\(zip.lastPathComponent)”", symbol: "archivebox.fill")

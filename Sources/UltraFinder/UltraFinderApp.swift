@@ -24,14 +24,22 @@ struct ChromeView: View {
     var height: CGFloat = Theme.defaultWindowSize.height
 
     var body: some View {
-        let sidebarW = min(Theme.sidebarWidth(for: width), max(Theme.sidebarMinWidth, width - 360))
+        let sidebarW = state.showSidebar ? min(Theme.sidebarWidth(for: width), max(Theme.sidebarMinWidth, width - 360)) : 0
         let paneW = max(320, width - sidebarW)
         ZStack(alignment: .topLeading) {
             HStack(spacing: 0) {
-                SidebarView(width: sidebarW, height: height)
-                    .frame(width: sidebarW, height: height)
-                MainPaneView(paneWidth: paneW, paneHeight: height)
-                    .frame(width: paneW, height: height)
+                if state.showSidebar {
+                    SidebarView(width: sidebarW, height: height).frame(width: sidebarW, height: height)
+                }
+                VStack(spacing: 0) {
+                    if state.tabs.count > 1 {
+                        TabBarView()
+                            .padding(.leading, state.showSidebar ? 0 : 92)
+                            .frame(height: 34)
+                    }
+                    MainPaneView(paneWidth: paneW, paneHeight: height - (state.tabs.count > 1 ? 34 : 0))
+                }
+                .frame(width: paneW, height: height)
             }
             .frame(width: width, height: height, alignment: .topLeading)
 
@@ -57,9 +65,65 @@ struct ChromeView: View {
             }
         }
         .frame(width: width, height: height, alignment: .topLeading)
+        .sheet(item: $state.itemEditor) { editor in
+            editor.body.environmentObject(state)
+        }
+        .sheet(isPresented: Binding(get: { state.batchRename != nil }, set: { if !$0 { state.batchRename = nil } })) {
+            RenameGroup(urls: state.batchRename ?? []).environmentObject(state)
+        }
         .animation(.easeInOut(duration: 0.18), value: state.activeSheet?.id)
         .animation(.easeInOut(duration: 0.15), value: state.quickLook?.id)
         .animation(.easeInOut(duration: 0.15), value: state.showCommandPalette)
+    }
+}
+
+private struct TabBarView: View {
+    @EnvironmentObject private var state: AppState
+    var body: some View {
+        HStack(spacing: 4) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 4) {
+                    ForEach(state.tabs) { tab in
+                        HStack(spacing: 6) {
+                            Button {
+                                state.selectTab(tab.id)
+                            } label: {
+                                Text(tab.id == state.activeTabID ? state.displayTitle : tab.entry.displayTitle)
+                                    .lineLimit(1)
+                                    .frame(maxWidth: 120)
+                            }
+                            .buttonStyle(.plain)
+                            Button { state.closeTab(tab.id) } label: {
+                                Image(systemName: "xmark").font(.system(size: 9, weight: .semibold))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        .font(.system(size: 12, weight: .medium))
+                        .padding(.horizontal, 10)
+                        .frame(height: 26)
+                        .background(RoundedRectangle(cornerRadius: 7).fill(Color.white.opacity(tab.id == state.activeTabID ? 0.13 : 0.03)))
+                        .contextMenu {
+                            Button("Close Other Tabs") {
+                                state.selectTab(tab.id)
+                                state.tabs.removeAll { $0.id != tab.id }
+                            }
+                            Button("Close Tabs to the Right") {
+                                if let index = state.tabs.firstIndex(where: { $0.id == tab.id }) {
+                                    let ids = Set(state.tabs.dropFirst(index + 1).map(\.id))
+                                    if let active = state.activeTabID, ids.contains(active) { state.selectTab(tab.id) }
+                                    state.tabs.removeAll { ids.contains($0.id) }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Button { state.newTab() } label: { Image(systemName: "plus").frame(width: 28, height: 26) }
+                .buttonStyle(.plain)
+                .help("New Tab")
+        }
+        .padding(.horizontal, 10)
+        .background(Color(white: 0.10).opacity(0.66))
     }
 }
 
@@ -89,6 +153,17 @@ struct MainWindowView: View {
 // MARK: - Window
 
 final class UltraWindow: NSWindow {
+    var browser: AppState?
+    static var active: AppState { (NSApp.mainWindow as? UltraWindow)?.browser ?? AppState.shared }
+    override func becomeMain() {
+        super.becomeMain()
+        browser?.syncLibrary()
+    }
+    override func close() {
+        browser?.stopBrowsing()
+        super.close()
+        AppDelegate.shared?.windows.removeAll { $0 === self }
+    }
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { true }
 
@@ -167,7 +242,16 @@ final class DragNSView: NSView {
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     static var shared: AppDelegate!
-    private(set) var mainWindow: UltraWindow?
+    var windows: [UltraWindow] = []
+    var mainWindow: UltraWindow? { NSApp.mainWindow as? UltraWindow ?? windows.last }
+
+    func newWindow(at folder: URL? = nil) {
+        let source = UltraWindow.active
+        var args = ["UltraFinder", "--view=" + source.viewMode.rawValue]
+        if let url = folder ?? source.currentBrowsingURL { args += ["--live", "--open-live=" + url.path] }
+        else { args.append(source.mode == .demo ? "--demo" : "--live") }
+        openMainWindow(args: args, browser: AppState(arguments: args))
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         AppDelegate.shared = self
@@ -177,7 +261,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let args = CommandLine.arguments
         if args.contains("--selftest") {
             SelfTest.runAndExit()
-            return
         }
 
         KeyHandler.shared.install()
@@ -206,7 +289,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         } else {
             openMainWindow()
         }
-        let state = AppState.shared
+        let state = UltraWindow.active
         if state.mode != .live { state.setMode(.live) }
         var isDir: ObjCBool = false
         if FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) {
@@ -250,8 +333,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return NSSize(width: max(Theme.minWindowSize.width, w), height: max(Theme.minWindowSize.height, h))
     }
 
-    func openMainWindow(args: [String] = CommandLine.arguments) {
-        if let existing = mainWindow {
+    func openMainWindow(args: [String] = CommandLine.arguments, browser: AppState? = nil) {
+        if browser == nil, let existing = mainWindow {
             existing.makeKeyAndOrderFront(nil)
             return
         }
@@ -275,16 +358,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if #available(macOS 11.0, *) { window.titlebarSeparatorStyle = .none }
         // Keep the native traffic lights — the content is laid out around them.
 
-        let hosting = NSHostingView(rootView: MainWindowView().environmentObject(AppState.shared))
+        let model = browser ?? AppState.shared
+        window.isReleasedWhenClosed = false
+        window.browser = model
+        let hosting = NSHostingView(rootView: MainWindowView().environmentObject(model))
         hosting.autoresizingMask = [.width, .height]
         window.contentView = hosting
 
         fitAndCenter(window, size: size)
+        if let other = mainWindow { window.cascadeTopLeft(from: NSPoint(x: other.frame.minX + 24, y: other.frame.maxY - 24)) }
         window.makeKeyAndOrderFront(nil)
         for type: NSWindow.ButtonType in [.closeButton, .miniaturizeButton, .zoomButton] {
             window.standardWindowButton(type)?.isHidden = true
         }
-        mainWindow = window
+        windows.append(window)
     }
 
     private func fitAndCenter(_ window: NSWindow, size: NSSize) {
@@ -337,7 +424,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 final class MenuTarget: NSObject {
     static let shared = MenuTarget()
 
-    private var state: AppState { AppState.shared }
+    private var state: AppState { UltraWindow.active }
 
     private func withTextEditor(_ action: (NSTextView) -> Void) -> Bool {
         if let text = NSApp.keyWindow?.firstResponder as? NSTextView {
@@ -349,6 +436,22 @@ final class MenuTarget: NSObject {
 
     @objc func openSettings(_ sender: Any?) { state.activeSheet = .settings }
     @objc func openShortcuts(_ sender: Any?) { state.activeSheet = .shortcuts }
+    @objc func desktopWindow(_ sender: Any?) { AppDelegate.shared.desktopWindow() }
+    @objc func desktopLevel(_ sender: Any?) {
+        if let window = NSApp.mainWindow as? UltraWindow { window.pinToDesktop(window.level == .normal) }
+    }
+    @objc func groupItems(_ sender: Any?) { state.groupSelection() }
+    @objc func moveHere(_ sender: Any?) { state.paste(move:true) }
+    @objc func options(_ sender: Any?) { state.showViewOptions = true }
+    @objc func customize(_ sender: Any?) {
+        if let url = state.primarySelectedItem?.url { state.itemEditor = .icon(url) }
+    }
+    @objc func editTags(_ sender: Any?) {
+        let urls = state.selectedItems.compactMap(\.url)
+        if !urls.isEmpty { state.itemEditor = .tags(urls) }
+    }
+    @objc func newWindow(_ sender: Any?) { AppDelegate.shared.newWindow() }
+    @objc func newTab(_ sender: Any?) { state.newTab() }
     @objc func newFolder(_ sender: Any?) { state.beginNewFolder() }
     @objc func openSelected(_ sender: Any?) { state.openSelected() }
     @objc func quickLook(_ sender: Any?) { state.showQuickLookForSelection() }
@@ -356,6 +459,9 @@ final class MenuTarget: NSObject {
     @objc func trashSelected(_ sender: Any?) { state.trashSelected() }
     @objc func duplicateSelected(_ sender: Any?) { state.duplicateSelected() }
     @objc func compressSelected(_ sender: Any?) { state.compressSelected() }
+    @objc func sidebar(_ sender: Any?) { state.showSidebar.toggle() }
+    @objc func redoFiles(_ sender: Any?) { if !withTextEditor({ $0.undoManager?.redo() }) { state.redoFileAction() } }
+    @objc func undoFiles(_ sender: Any?) { if !withTextEditor({ $0.undoManager?.undo() }) { state.undoFileAction() } }
     @objc func copySelected(_ sender: Any?) { if !withTextEditor({ $0.copy(nil) }) { state.copySelected() } }
     @objc func cutSelected(_ sender: Any?) { if !withTextEditor({ $0.cut(nil) }) { state.cutSelected() } }
     @objc func pasteItems(_ sender: Any?) { if !withTextEditor({ $0.paste(nil) }) { state.paste() } }
@@ -410,7 +516,7 @@ enum MainMenuBuilder {
             return menu
         }
 
-        func add(_ menu: NSMenu, _ title: String, _ action: Selector?, _ key: String = "",
+        @discardableResult func add(_ menu: NSMenu, _ title: String, _ action: Selector?, _ key: String = "",
                  _ mods: NSEvent.ModifierFlags = [.command], target: AnyObject? = nil) -> NSMenuItem {
             let item = NSMenuItem(title: title, action: action, keyEquivalent: key)
             item.keyEquivalentModifierMask = key.isEmpty ? [] : mods
@@ -437,8 +543,13 @@ enum MainMenuBuilder {
 
         // File
         let file = addMenu("File")
+        add(file, "New Folder with Selection", #selector(MenuTarget.groupItems(_:)), "n", [.control,.command])
+        add(file, "New Window", #selector(MenuTarget.newWindow(_:)), "n")
+        add(file, "New Tab", #selector(MenuTarget.newTab(_:)), "t")
         add(file, "New Folder", #selector(MenuTarget.newFolder(_:)), "n", [.command, .shift])
         add(file, "Open", #selector(MenuTarget.openSelected(_:)), "o")
+        add(file, "Customize Icon…", #selector(MenuTarget.customize(_:)), "i", [.command,.option])
+        add(file, "Tags…", #selector(MenuTarget.editTags(_:)), "t", [.command,.option])
         add(file, "Quick Look", #selector(MenuTarget.quickLook(_:)), "y", [.command])
         add(file, "Go to Folder…", #selector(MenuTarget.goToFolder(_:)), "g", [.command, .shift])
         file.addItem(.separator())
@@ -452,9 +563,12 @@ enum MainMenuBuilder {
 
         // Edit
         let edit = addMenu("Edit")
+        add(edit, "Undo", #selector(MenuTarget.undoFiles(_:)), "z")
+        add(edit, "Redo", #selector(MenuTarget.redoFiles(_:)), "z", [.command,.shift])
         add(edit, "Copy", #selector(MenuTarget.copySelected(_:)), "c")
         add(edit, "Cut", #selector(MenuTarget.cutSelected(_:)), "x")
         add(edit, "Paste", #selector(MenuTarget.pasteItems(_:)), "v")
+        add(edit, "Move Items Here", #selector(MenuTarget.moveHere(_:)), "v", [.option,.command])
         add(edit, "Select All", #selector(MenuTarget.selectAll(_:)), "a")
         edit.addItem(.separator())
         add(edit, "Find", #selector(MenuTarget.search(_:)), "f")
@@ -467,6 +581,8 @@ enum MainMenuBuilder {
         add(view, "as Columns", #selector(MenuTarget.setColumns(_:)), "3")
         add(view, "as Gallery", #selector(MenuTarget.setGallery(_:)), "4")
         view.addItem(.separator())
+        add(view, "Toggle Sidebar", #selector(MenuTarget.sidebar(_:)), "s", [.command,.control])
+        add(view, "Show View Options", #selector(MenuTarget.options(_:)), "j")
         add(view, "Show Inspector", #selector(MenuTarget.toggleInspector(_:)), "i")
         add(view, "Show Hidden Files", #selector(MenuTarget.toggleHidden(_:)), ".", [.command, .shift])
         add(view, "Show Status Bar", #selector(MenuTarget.toggleStatusBar(_:)), "/", [.command, .shift])
@@ -503,6 +619,9 @@ enum MainMenuBuilder {
 
         // Window
         let window = addMenu("Window")
+        add(window, "New Desktop Window", #selector(MenuTarget.desktopWindow(_:)))
+        add(window, "Pin or Unpin Window on Desktop", #selector(MenuTarget.desktopLevel(_:)))
+        window.addItem(.separator())
         let minimizeItem = add(window, "Minimize", #selector(NSWindow.performMiniaturize(_:)), "m")
         minimizeItem.target = nil
         let zoomItem = add(window, "Zoom", #selector(NSWindow.performZoom(_:)), "")
@@ -537,7 +656,7 @@ final class KeyHandler {
     }
 
     func handle(_ event: NSEvent) -> Bool {
-        let state = AppState.shared
+        guard let state = (event.window as? UltraWindow)?.browser, event.window?.attachedSheet == nil else { return false }
         let flags = event.modifierFlags.intersection([.command, .shift, .option, .control])
         let key = event.charactersIgnoringModifiers?.lowercased() ?? ""
         let keyCode = event.keyCode
@@ -581,22 +700,33 @@ final class KeyHandler {
                 }
                 return true
             case 36, 76: // Return / Enter
+                if state.mode == .live && state.selectedItems.count > 1 {
+                    state.batchRename = state.selectedItems.compactMap(\.url)
+                    return true
+                }
                 if state.selectedItems.count == 1, let item = state.selectedItems.first, !state.currentLocation.isVirtual {
                     state.activeSheet = .rename(item)
                     return true
                 }
                 return false
-            case 123: state.moveSelection(.left); return true
-            case 124: state.moveSelection(.right); return true
+            case 123, 124:
+                if state.viewMode == .list, let current = state.primarySelectedItem, current.isFolder,
+                   (state.expanded[current.id] != nil) == (keyCode == 123), !state.isSearchActive {
+                    state.expand(current)
+                } else { state.moveSelection(keyCode == 123 ? .left : .right) }
+                return true
             case 125: state.moveSelection(.down); return true
             case 126: state.moveSelection(.up); return true
-            default: return false
+            default:
+                if key.first?.isLetter == true || key.first?.isNumber == true { state.selectByTyping(key); return true }
+                return false
             }
         }
 
         // Command + Shift combos
         if flags == [.command, .shift] {
             switch key {
+            case "z": state.redoFileAction(); return true
             case "n": state.beginNewFolder(); return true
             case "f": state.setSearchScope(.deep); state.beginSearch(); return true
             case "g": state.activeSheet = .goToFolder; return true
@@ -607,7 +737,14 @@ final class KeyHandler {
             default: return false
             }
         }
+        if keyCode == 48 && (flags == [.control] || flags == [.control,.shift]) {
+            state.moveTab(flags.contains(.shift) ? -1 : 1)
+            return true
+        }
         if flags == [.command, .option] {
+            if keyCode == 34 { MenuTarget.shared.customize(nil); return true }
+            if keyCode == 17 { MenuTarget.shared.editTags(nil); return true }
+            if keyCode == 9 { state.paste(move:true); return true }
             if key == "c" {
                 if let item = state.selectedItems.first { state.copyPath(of: item) }
                 return true
@@ -615,6 +752,8 @@ final class KeyHandler {
             return false
         }
         if flags == [.command, .control] {
+            if key == "s" { state.showSidebar.toggle(); return true }
+            if key == "n" { state.groupSelection(); return true }
             if key == "z" { state.compressSelected(); return true }
             return false
         }
@@ -623,12 +762,20 @@ final class KeyHandler {
         if flags == .command {
             switch keyCode {
             case 126: state.goUp(); return true
+            case 125: state.openSelected(); return true
             case 51, 117: state.trashSelected(); return true
             default: break
             }
             switch key {
+            case "z": state.undoFileAction(); return true
+            case "n": AppDelegate.shared.newWindow(); return true
+            case "t": state.newTab(); return true
+            case "w":
+                if state.tabs.count > 1, let id = state.activeTabID { state.closeTab(id); return true }
+                return false
             case "f": state.beginSearch(); return true
             case "k": state.showCommandPalette.toggle(); return true
+            case "j": state.showViewOptions = true; return true
             case "i": state.toggleInspector(); return true
             case "o": state.openSelected(); return true
             case "d": state.duplicateSelected(); return true
