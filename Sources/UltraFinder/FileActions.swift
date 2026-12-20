@@ -15,7 +15,8 @@ struct FileMove {
         for move in moves {
             let path = move.to.standardizedFileURL.path
             guard FileSystemService.isValidName(move.to.lastPathComponent) else { throw FileSystemError.invalidName }
-            guard destinations.insert(path.lowercased()).inserted, !manager.fileExists(atPath: path) else {
+            guard destinations.insert(path.lowercased()).inserted,
+                  !FileSystemService.pathExists(move.to) || FileSystemService.sameFile(move.from, move.to) else {
                 throw FileSystemError.generic("“\(move.to.lastPathComponent)” already exists or is used twice.")
             }
             var parent = move.from.deletingLastPathComponent().standardizedFileURL
@@ -107,7 +108,7 @@ struct RenameGroup: View {
                     do {
                         try FileMove.apply(plan)
                         state.recordMoves(plan)
-                        state.loadCurrent()
+                        if !state.applyLiveRenames(plan) { state.loadCurrent() }
                         dismiss()
                     } catch { self.error = error.localizedDescription }
                 }.disabled(plan.isEmpty).keyboardShortcut(.defaultAction)
@@ -117,6 +118,7 @@ struct RenameGroup: View {
 }
 
 struct UndoRecord {
+    let id: UUID
     var moves: [FileMove]
     var created: [URL]
     var replaced: [FileMove]
@@ -126,7 +128,8 @@ struct UndoRecord {
               let device = attrs[.systemNumber] as? NSNumber, let serial = attrs[.systemFileNumber] as? NSNumber else { return nil }
         return "\(device):\(serial)"
     }
-    init(moves: [FileMove], created: [URL], replaced: [FileMove] = []) {
+    init(moves: [FileMove], created: [URL], replaced: [FileMove] = [], id: UUID = UUID()) {
+        self.id = id
         self.moves = moves
         self.created = created
         self.replaced = replaced
@@ -187,20 +190,27 @@ struct RedoRecord {
 }
 
 extension AppState {
-    func recordMoves(_ moves: [FileMove] = [], created: [URL] = [], replaced: [FileMove] = []) {
-        guard !moves.isEmpty || !created.isEmpty else { return }
+    @discardableResult
+    func recordMoves(_ moves: [FileMove] = [], created: [URL] = [], replaced: [FileMove] = []) -> UndoRecord? {
+        guard !moves.isEmpty || !created.isEmpty || !replaced.isEmpty else { return nil }
         redoHistory.removeAll()
-        fileHistory.append(UndoRecord(moves: moves, created: created, replaced: replaced))
+        let record = UndoRecord(moves: moves, created: created, replaced: replaced)
+        fileHistory.append(record)
         if fileHistory.count > 40 { fileHistory.removeFirst() }
+        return record
     }
 
-    func undoFileAction() {
+    func undoFileAction(recordID: UUID? = nil) {
         if mode == .demo { performUndoFromToast(); return }
         guard let action = fileHistory.last else { return }
+        if let recordID, action.id != recordID {
+            showToast("That action can no longer be undone because newer actions occurred.", symbol: "info.circle.fill")
+            return
+        }
         do {
             redoHistory.append(try action.restore())
             fileHistory.removeLast()
-            loadCurrent()
+            refreshAfterHistoryChange()
             showToast("Undone")
         } catch { showToast(error.localizedDescription, symbol: "exclamationmark.triangle") }
     }
@@ -210,7 +220,7 @@ extension AppState {
         do {
             fileHistory.append(try action.repeatAction())
             redoHistory.removeLast()
-            loadCurrent()
+            refreshAfterHistoryChange()
             showToast("Redone")
         } catch { showToast(error.localizedDescription, symbol: "exclamationmark.triangle") }
     }
@@ -234,13 +244,18 @@ extension AppState {
         }
         guard !changes.isEmpty else { showToast("Couldn’t move items to Trash", symbol: "exclamationmark.triangle"); return }
         TrashJournal.record(changes)
-        recordMoves(changes)
-        loadCurrent()
-        showToast("Moved \(changes.count) of \(urls.count) to Trash", symbol: "trash", undo: { [weak self] in self?.undoFileAction() })
+        let record = recordMoves(changes)
+        let removedURLs = changes.map(\.from)
+        if !removeVisibleLiveItems(removedURLs) {
+            refreshAfterDrop()
+        }
+        showToast("Moved \(changes.count) of \(urls.count) to Trash", symbol: "trash", undo: { [weak self] in
+            self?.undoFileAction(recordID: record?.id)
+        })
     }
 
     func putBack(_ url: URL) {
-        if TrashJournal.entries.contains(where: { $0.trashed.standardizedFileURL == url.standardizedFileURL && $0.stillExists }) {
+        if let entry = TrashJournal.entries.first(where: { $0.trashed.standardizedFileURL == url.standardizedFileURL && $0.stillExists }) {
             do {
                 try TrashJournal.restore(url)
                 for index in fileHistory.indices.reversed() {
@@ -248,7 +263,7 @@ extension AppState {
                     fileHistory[index].identities[url] = nil
                     if fileHistory[index].moves.isEmpty && fileHistory[index].created.isEmpty { fileHistory.remove(at: index) }
                 }
-                loadCurrent()
+                patchTrashMove(from: url, to: entry.original)
                 return
             }
             catch { showToast(error.localizedDescription, symbol: "exclamationmark.triangle"); return }
@@ -266,7 +281,7 @@ extension AppState {
                 fileHistory[index].identities[move.to] = nil
                 if fileHistory[index].moves.isEmpty && fileHistory[index].created.isEmpty { fileHistory.remove(at: index) }
             }
-            loadCurrent()
+            patchTrashMove(from: url, to: move.from)
         }
         catch { showToast(error.localizedDescription, symbol: "exclamationmark.triangle") }
     }
@@ -285,10 +300,13 @@ extension AppState {
         alert.addButton(withTitle: "Empty Trash").hasDestructiveAction = true
         guard alert.runModal() == .alertSecondButtonReturn else { return }
         var failed = 0
+        var removed = [URL]()
         for file in files {
-            do { try manager.removeItem(at: file) } catch { failed += 1 }
+            do { try manager.removeItem(at: file); removed.append(file) } catch { failed += 1 }
         }
-        loadCurrent()
+        if inTrash, !removed.isEmpty {
+            _ = removeVisibleLiveItems(removed)
+        }
         showToast(failed == 0 ? "Trash emptied" : "\(failed) items couldn’t be deleted")
     }
 

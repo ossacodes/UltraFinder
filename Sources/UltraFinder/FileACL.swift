@@ -23,7 +23,16 @@ enum FileACL {
     static func write(_ text: String, to url: URL) throws {
         let fd = try descriptor(url)
         defer { close(fd) }
-        guard let acl = acl_from_text(text) else { throw FileSystemError.generic("The access rules are invalid.") }
+        let acl: acl_t
+        if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            // Clearing the text field removes the extended ACL instead of
+            // failing validation, so permissions can be reset entirely.
+            guard let empty = acl_init(0) else { throw FileSystemError.generic("The access rules couldn’t be cleared.") }
+            acl = empty
+        } else {
+            guard let parsed = acl_from_text(text) else { throw FileSystemError.generic("The access rules are invalid.") }
+            acl = parsed
+        }
         defer { acl_free(UnsafeMutableRawPointer(acl)) }
         guard acl_set_fd_np(fd, acl, ACL_TYPE_EXTENDED) == 0 else {
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EACCES)

@@ -6,14 +6,8 @@ import AppKit
 struct GridModeView: View {
     @EnvironmentObject private var state: AppState
     let paneWidth: CGFloat
-    @State private var openStacks = Set<String>()
-    private var desktopStacks: Bool {
-        state.layout.desktopStacks == true &&
-        state.currentBrowsingURL?.standardizedFileURL == FileManager.default.urls(for: .desktopDirectory, in: .userDomainMask).first?.standardizedFileURL
-    }
-    private var sections: [GridSection] {
-        desktopStacks ? GroupMode.kind.sections(state.flatSortedItems) : state.groupedSections
-    }
+    private var desktopStacks: Bool { state.desktopStacksActive }
+    private var sections: [GridSection] { state.displaySections }
 
     private var cellWidth: CGFloat { state.layout.iconSize + 48 }
     private var cellHeight: CGFloat { state.layout.iconSize + 36 + max(0, state.layout.textSize - 13) * 2 }
@@ -30,11 +24,11 @@ struct GridModeView: View {
                 LazyVStack(alignment: .leading, spacing: 0) {
                     ForEach(sections) { section in
                         Section {
-                            if desktopStacks && !openStacks.contains(section.title) {
+                            if desktopStacks && !state.openDesktopStacks.contains(section.title) {
                                 stackTile(section)
                             }
                             ForEach(section.rows(columns: columns).filter { _ in
-                                desktopStacks ? openStacks.contains(section.title) : !state.collapsedGroups.contains(section.title)
+                                desktopStacks ? state.openDesktopStacks.contains(section.title) : !state.collapsedGroups.contains(section.title)
                             }, id: \.first?.id) { row in
                                 gridRow(row)
                                     .frame(height: row.endIndex == section.items.endIndex
@@ -80,7 +74,7 @@ struct GridModeView: View {
 
     private func stackTile(_ section: GridSection) -> some View {
         Button {
-            openStacks.insert(section.title)
+            state.openDesktopStacks.insert(section.title)
         } label: {
             VStack(spacing: 5) {
                 ZStack {
@@ -102,16 +96,16 @@ struct GridModeView: View {
         ZStack(alignment: .topLeading) {
             Button {
                 if desktopStacks {
-                    if openStacks.contains(section.title) { openStacks.remove(section.title) }
-                    else { openStacks.insert(section.title) }
+                    if state.openDesktopStacks.contains(section.title) { state.openDesktopStacks.remove(section.title) }
+                    else { state.openDesktopStacks.insert(section.title) }
                 } else { state.toggleStack(section.title) }
             } label: {
                 HStack(spacing: 7) {
                     Text(section.title)
-                    if desktopStacks ? !openStacks.contains(section.title) : state.collapsedGroups.contains(section.title) {
+                    if desktopStacks ? !state.openDesktopStacks.contains(section.title) : state.collapsedGroups.contains(section.title) {
                         Text("\(section.items.count)").font(.caption).foregroundStyle(.secondary)
                     }
-                    Image(systemName: (desktopStacks ? !openStacks.contains(section.title) : state.collapsedGroups.contains(section.title)) ? "chevron.right" : "chevron.down")
+                    Image(systemName: (desktopStacks ? !state.openDesktopStacks.contains(section.title) : state.collapsedGroups.contains(section.title)) ? "chevron.right" : "chevron.down")
                         .font(.system(size: 10, weight: .semibold)).foregroundStyle(.secondary)
                 }
             }.buttonStyle(.plain)
@@ -309,7 +303,9 @@ struct ItemContextMenu: View {
                     values.isUserImmutable = !locked
                     var target = url
                     try target.setResourceValues(values)
-                    state.loadCurrent()
+                    // The file's Finder flags changed, not its displayed
+                    // metadata. The menu label re-reads the immutable flag on
+                    // next open, so no folder reload is needed.
                     state.showToast(locked ? "Unlocked" : "Locked", symbol: locked ? "lock.open" : "lock")
                 } catch { state.showToast(error.localizedDescription, symbol: "exclamationmark.triangle") }
             } label: {
@@ -330,7 +326,7 @@ struct ItemContextMenu: View {
                                 try FileSystemService.extractZip(url)
                             }.value
                             state.recordMoves(created: [result])
-                            state.refreshAfterDrop()
+                            if !state.upsertLiveItems([result]) { state.refreshAfterDrop() }
                             state.showToast("Extracted to “\(result.lastPathComponent)”")
                         } catch {
                             state.showToast(error.localizedDescription, symbol: "exclamationmark.triangle.fill")
@@ -368,7 +364,7 @@ struct ItemContextMenu: View {
                 do {
                     let alias = try FileSystemService.makeAlias(for: url)
                     state.recordMoves(created: [alias])
-                    state.refreshAfterDrop()
+                    if !state.upsertLiveItems([alias]) { state.refreshAfterDrop() }
                     state.showToast("Alias created")
                 } catch {
                     state.showToast("Couldn’t create alias: \(error.localizedDescription)", symbol: "exclamationmark.triangle.fill")

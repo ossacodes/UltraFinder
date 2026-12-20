@@ -43,7 +43,9 @@ struct MediaTrimEditor: View {
                 Text("End · \(end, specifier: "%.1f") s")
                 Slider(value: $end, in: min(duration, start + 0.1)...duration)
                 Toggle("Export audio only", isOn: $audioOnly)
-            } else { ProgressView() }
+            } else if error.isEmpty {
+                ProgressView()
+            }
             if !error.isEmpty { Text(error).foregroundStyle(.orange) }
             HStack {
                 Spacer()
@@ -54,7 +56,7 @@ struct MediaTrimEditor: View {
                         do {
                             let result = try await MediaTrim.export(url, start: start, end: end, audioOnly: audioOnly)
                             state.recordMoves(created: [result])
-                            state.refreshAfterDrop()
+                            if !state.upsertLiveItems([result]) { state.refreshAfterDrop() }
                             dismiss()
                         } catch { self.error = error.localizedDescription; busy = false }
                     }

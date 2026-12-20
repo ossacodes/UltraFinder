@@ -22,6 +22,10 @@ struct ImageCrop: Equatable {
 }
 
 enum ImageTools {
+    private final class MaskBox: @unchecked Sendable {
+        var result: Result<CVPixelBuffer, Error>?
+    }
+
     static func export(_ url: URL, width: Int? = nil, format: UTType = .png, removeBackground: Bool = false, crop: ImageCrop? = nil) throws -> URL {
         guard var image = CIImage(contentsOf: url, options: [.applyOrientationProperty: true]) else {
             throw FileSystemError.generic("Unable to read image.")
@@ -29,11 +33,36 @@ enum ImageTools {
         if removeBackground {
             let request = VNGenerateForegroundInstanceMaskRequest()
             let handler = VNImageRequestHandler(ciImage: image)
-            try handler.perform([request])
-            guard let observation = request.results?.first, !observation.allInstances.isEmpty else {
-                throw FileSystemError.generic("No foreground subject was found.")
+            let box = MaskBox()
+            let semaphore = DispatchSemaphore(value: 0)
+            DispatchQueue.global(qos: .userInitiated).async {
+                do {
+                    try handler.perform([request])
+                    guard let observation = request.results?.first, !observation.allInstances.isEmpty else {
+                        throw FileSystemError.generic("No foreground subject was found.")
+                    }
+                    let buffer = try observation.generateScaledMaskForImage(forInstances: observation.allInstances, from: handler)
+                    box.result = .success(buffer)
+                } catch {
+                    box.result = .failure(error)
+                }
+                semaphore.signal()
             }
-            let buffer = try observation.generateScaledMaskForImage(forInstances: observation.allInstances, from: handler)
+            // Vision's on-device model compilation has been observed to stall
+            // indefinitely on some macOS boots. Never leave an export spinning
+            // forever with no way to recover.
+            if semaphore.wait(timeout: .now() + 30) == .timedOut {
+                request.cancel()
+                throw FileSystemError.generic("Background removal timed out. Try again after Vision finishes loading.")
+            }
+            guard let result = box.result else {
+                throw FileSystemError.generic("Background removal produced no result.")
+            }
+            let buffer: CVPixelBuffer
+            switch result {
+            case .success(let value): buffer = value
+            case .failure(let error): throw error
+            }
             let mask = CIImage(cvPixelBuffer: buffer)
             image = image.applyingFilter("CIBlendWithMask", parameters: [
                 kCIInputBackgroundImageKey: CIImage(color: .clear).cropped(to: image.extent),
@@ -124,7 +153,7 @@ struct ImageToolsEditor: View {
                         do {
                             let result = try await Task.detached { try ImageTools.export(url, width: size, format: remove ? .png : type, removeBackground: remove, crop: region) }.value
                             state.recordMoves(created: [result])
-                            state.refreshAfterDrop()
+                            if !state.upsertLiveItems([result]) { state.refreshAfterDrop() }
                             dismiss()
                         } catch { self.error = error.localizedDescription; busy = false }
                     }

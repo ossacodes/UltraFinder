@@ -1,6 +1,18 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
+enum TabOrdering {
+    static func moving(_ source: UUID, before target: UUID, in tabs: [BrowserTab]) -> [BrowserTab] {
+        guard source != target,
+              let from = tabs.firstIndex(where: { $0.id == source }),
+              let to = tabs.firstIndex(where: { $0.id == target }) else { return tabs }
+        var result = tabs
+        let tab = result.remove(at: from)
+        result.insert(tab, at: from < to ? to - 1 : to)
+        return result
+    }
+}
+
 struct TabReorderDelegate: DropDelegate {
     let state: AppState
     let target: UUID
@@ -11,10 +23,7 @@ struct TabReorderDelegate: DropDelegate {
             guard let value = value as? String, value.hasPrefix("ultrafinder-tab:"),
                   let id = UUID(uuidString: String(value.dropFirst("ultrafinder-tab:".count))) else { return }
             Task { @MainActor in
-                guard let from = state.tabs.firstIndex(where: { $0.id == id }),
-                      let to = state.tabs.firstIndex(where: { $0.id == target }), from != to else { return }
-                let tab = state.tabs.remove(at: from)
-                state.tabs.insert(tab, at: to)
+                state.tabs = TabOrdering.moving(id, before: target, in: state.tabs)
             }
         }
         return true

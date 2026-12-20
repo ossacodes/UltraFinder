@@ -156,6 +156,8 @@ struct QuickLookOverlay: View {
                                     ForEach(previews) { file in
                                         Button {
                                             state.quickLook = QuickLookPayload(item: file)
+                                            state.selection = [file.id]
+                                            state.lastSelectedID = file.id
                                             indexSheet = false
                                         } label: {
                                             VStack(spacing: 8) {
@@ -200,7 +202,10 @@ struct QuickLookOverlay: View {
                 do { try await Task.sleep(for: .seconds(4)) } catch { return }
                 let order = state.orderedItems
                 guard let current = state.quickLook?.item.id, let index = order.firstIndex(where: { $0.id == current }), !order.isEmpty else { return }
-                state.quickLook = QuickLookPayload(item: order[(index + 1) % order.count])
+                let next = order[(index + 1) % order.count]
+                state.selection = [next.id]
+                state.lastSelectedID = next.id
+                state.quickLook = QuickLookPayload(item: next)
             }
         }
     }
@@ -272,6 +277,7 @@ struct QuickLookOverlay: View {
                 .overlay(Circle().strokeBorder(Color.white.opacity(0.10), lineWidth: 1))
         }
         .buttonStyle(.plain)
+        .accessibilityLabel(Text(help))
         .help(help)
     }
 
@@ -299,7 +305,7 @@ struct QuickLookOverlay: View {
 
     @ViewBuilder
     private var previewBody: some View {
-        if let url = item.url, !item.isFolder && item.kind != .application {
+        if let url = item.url, !item.isFolder {
             SystemPreview(url: url).id(url)
         } else {
         switch item.kind {
@@ -389,7 +395,7 @@ struct QuickLookOverlay: View {
             RoundedRectangle(cornerRadius: 18, style: .continuous)
                 .fill(Color.black.opacity(0.28))
             if state.mode == .live, let url = item.url {
-                ThumbnailView(url: url, side: 520, corner: 16)
+                ThumbnailView(url: url, side: 520, corner: 16, modifiedAt: item.modifiedAt)
                     .frame(maxWidth: 520, maxHeight: 500)
                     .aspectRatio(contentMode: .fit)
                     .padding(14)
@@ -864,11 +870,15 @@ struct QuickLookOverlay: View {
             Text(item.name)
                 .font(Theme.font(20, .semibold))
                 .foregroundColor(.white.opacity(0.94))
-            Text(item.kind == .application ? "Demo application bundle" : "\(item.kindText) · \(DisplayFormat.bytes(item.size))")
+            Text(item.kind == .application
+                 ? (state.mode == .live ? "Application bundle" : "Demo application bundle")
+                 : "\(item.kindText) · \(DisplayFormat.bytes(item.size))")
                 .font(Theme.font(13, .regular))
                 .foregroundColor(Color.white.opacity(0.52))
             Text(item.kind == .application
-                 ? "Switch to Live Mac to launch real applications. In the Demo Library, apps are represented as sample items."
+                 ? (state.mode == .live
+                    ? "Open the application to launch it, or inspect its details in the Inspector."
+                    : "Switch to Live Mac to launch real applications. In the Demo Library, apps are represented as sample items.")
                  : "No rich preview is available for this type. You can still inspect its metadata, tags and checksum in the Inspector.")
                 .font(Theme.font(12.5, .regular))
                 .foregroundColor(Color.white.opacity(0.42))

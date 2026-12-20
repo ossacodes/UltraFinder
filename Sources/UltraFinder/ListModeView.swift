@@ -61,11 +61,20 @@ struct ListModeView: View {
 
     private let rowHeight: CGFloat = 32
     private let hPad: CGFloat = 16
-    private var dateW: CGFloat { state.layout.showDate && paneWidth >= 465 ? 154 : 0 }
-    private var sizeW: CGFloat { state.layout.showSize && paneWidth >= 345 ? 84 : 0 }
-    private var kindW: CGFloat { state.layout.showKind && paneWidth >= 625 ? 128 : 0 }
 
-    private var columns: [DetailColumn] { state.layout.columns }
+    /// Hide secondary columns before the Name column is squeezed out. Optional
+    /// columns (Created, Tags, and so on) remain available when explicitly
+    /// enabled in View Options.
+    private var columns: [DetailColumn] {
+        state.layout.columns.filter { column in
+            switch column {
+            case .modified: return paneWidth >= 465
+            case .size: return paneWidth >= 345
+            case .kind: return paneWidth >= 625
+            default: return true
+            }
+        }
+    }
     private var nameWidth: CGFloat {
         max(76, paneWidth - hPad * 2 - columns.reduce(0) { $0 + state.layout.width(for: $1) } - 48)
     }
@@ -84,6 +93,10 @@ struct ListModeView: View {
                                 selected: state.selection.contains(item.id),
                                 isAlt: index % 2 == 1,
                                 nameWidth: nameWidth,
+                                layout: state.layout,
+                                columns: columns,
+                                isSearchActive: state.isSearchActive,
+                                showExtensions: state.showExtensions,
                                 dateText: DisplayFormat.listDate(item.modifiedAt),
                                 sizeText: item.kind == .folder ? "—" : DisplayFormat.bytes(item.size),
                                 kindText: item.kindText
@@ -189,6 +202,10 @@ struct ListRowView: View, Equatable {
     let selected: Bool
     let isAlt: Bool
     let nameWidth: CGFloat
+    let layout: ViewOptions
+    let columns: [DetailColumn]
+    let isSearchActive: Bool
+    let showExtensions: Bool
     let dateText: String
     let sizeText: String
     let kindText: String
@@ -197,15 +214,16 @@ struct ListRowView: View, Equatable {
     @State private var hovered = false
 
     private let rowHeight: CGFloat = 32
-    private var dateW: CGFloat { state.layout.showDate && paneWidth >= 465 ? 154 : 0 }
-    private var sizeW: CGFloat { state.layout.showSize && paneWidth >= 345 ? 84 : 0 }
-    private var kindW: CGFloat { state.layout.showKind && paneWidth >= 625 ? 128 : 0 }
 
     static func == (lhs: ListRowView, rhs: ListRowView) -> Bool {
         lhs.item == rhs.item && lhs.depth == rhs.depth && lhs.isExpanded == rhs.isExpanded && lhs.paneWidth == rhs.paneWidth
             && lhs.selected == rhs.selected
             && lhs.isAlt == rhs.isAlt
             && lhs.nameWidth == rhs.nameWidth
+            && lhs.layout == rhs.layout
+            && lhs.columns == rhs.columns
+            && lhs.isSearchActive == rhs.isSearchActive
+            && lhs.showExtensions == rhs.showExtensions
             && lhs.dateText == rhs.dateText
             && lhs.sizeText == rhs.sizeText
             && lhs.kindText == rhs.kindText
@@ -214,7 +232,7 @@ struct ListRowView: View, Equatable {
     var body: some View {
         HStack(spacing: 0) {
             HStack(spacing: 6) {
-                if item.isFolder && !state.isSearchActive {
+                if item.isFolder && !isSearchActive {
                     Button { state.expand(item) } label: {
                         Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
                             .font(.system(size: 10, weight: .bold)).foregroundStyle(.secondary)
@@ -224,7 +242,7 @@ struct ListRowView: View, Equatable {
                 ItemMiniIcon(item: item, size: 23)
                     .frame(width: 26, height: 26)
                 InlineFilename(item: item)
-                    .font(Theme.font(state.layout.textSize + 0.5, selected ? .semibold : .regular))
+                    .font(Theme.font(layout.textSize + 0.5, selected ? .semibold : .regular))
                     .foregroundColor(selected ? .white : Theme.itemLabel)
                     .lineLimit(1)
                     .truncationMode(.middle)
@@ -233,7 +251,7 @@ struct ListRowView: View, Equatable {
             .padding(.leading, 4 + min(CGFloat(depth * 15), nameWidth * 0.45))
             .frame(width: nameWidth + 36, alignment: .leading)
 
-            ForEach(state.layout.columns) { column in
+            ForEach(columns) { column in
                 Text(column.text(item))
                     .font(Theme.font(12.5, .regular))
                     .foregroundColor(selected ? Color.white.opacity(0.9) : Color.white.opacity(0.58))
@@ -241,7 +259,7 @@ struct ListRowView: View, Equatable {
                     .truncationMode(.tail)
                     .padding(.leading, 8)
                     .padding(.trailing, 8)
-                    .frame(width: state.layout.width(for: column), alignment: column == .size ? .trailing : .leading)
+                    .frame(width: layout.width(for: column), alignment: column == .size ? .trailing : .leading)
                     .clipped()
             }
         }

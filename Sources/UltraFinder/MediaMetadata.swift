@@ -25,7 +25,11 @@ struct MediaMetadata: View {
             var result = [(String,String)]()
             if let width = props[kCGImagePropertyPixelWidth] as? Int,
                let height = props[kCGImagePropertyPixelHeight] as? Int {
-                result.append(("Dimensions", "\(width) × \(height)"))
+                // Orientations 5–8 are rotated a quarter turn; report the
+                // displayed size instead of the stored sensor dimensions.
+                let orientation = (props[kCGImagePropertyOrientation] as? NSNumber)?.intValue ?? 1
+                let rotated = (5...8).contains(orientation)
+                result.append(("Dimensions", rotated ? "\(height) × \(width)" : "\(width) × \(height)"))
             }
             if let exif = props[kCGImagePropertyExifDictionary] as? [CFString:Any],
                let iso = exif[kCGImagePropertyExifISOSpeedRatings] as? [Int], let first = iso.first {
@@ -43,7 +47,9 @@ struct MediaMetadata: View {
         var result = [("Duration", String(format: "%.1f s", duration))]
         if let tracks = try? await asset.loadTracks(withMediaType: .video), let track = tracks.first {
             if let size = try? await track.load(.naturalSize) {
-                result.append(("Video size", "\(Int(size.width)) × \(Int(size.height))"))
+                let transform = (try? await track.load(.preferredTransform)) ?? .identity
+                let transformed = CGRect(origin: .zero, size: size).applying(transform)
+                result.append(("Video size", "\(Int(abs(transformed.width).rounded())) × \(Int(abs(transformed.height).rounded()))"))
             }
             if let fps = try? await track.load(.nominalFrameRate) { result.append(("Frame rate", String(format: "%.2f fps", fps))) }
         }

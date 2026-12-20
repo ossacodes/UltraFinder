@@ -717,6 +717,7 @@ struct SettingsSheet: View {
     @EnvironmentObject private var state: AppState
     @AppStorage("uf.springLoading") private var springLoading = true
     @AppStorage("uf.springDelay") private var springDelay = 0.8
+    @AppStorage("uf.startupFolder") private var startupFolder = ""
     var maxContentHeight: CGFloat = 480
 
     var body: some View {
@@ -809,7 +810,7 @@ struct SettingsSheet: View {
                             HStack {
                                 VStack(alignment: .leading, spacing: 3) {
                                     Text("New window folder").font(.headline)
-                                    Text(UserDefaults.standard.string(forKey: "uf.startupFolder") ?? "Home")
+                                    Text(startupFolder.isEmpty ? "Home" : startupFolder)
                                         .font(.caption).foregroundStyle(.secondary).lineLimit(1)
                                 }
                                 Spacer()
@@ -818,10 +819,10 @@ struct SettingsSheet: View {
                                     panel.canChooseDirectories = true
                                     panel.canChooseFiles = false
                                     if panel.runModal() == .OK, let url = panel.url {
-                                        UserDefaults.standard.set(url.path, forKey: "uf.startupFolder")
+                                        startupFolder = url.path
                                     }
                                 }
-                                Button("Reset") { UserDefaults.standard.removeObject(forKey: "uf.startupFolder") }
+                                Button("Reset") { startupFolder = "" }
                             }
                             toggleRow("Inspector panel", subtitle: "Metadata, tags and SHA-256 checksum sidebar", isOn: state.showInspector) {
                                 state.toggleInspector()
@@ -931,6 +932,8 @@ struct SettingsSheet: View {
             }
             Spacer()
             GlassToggle(isOn: isOn, action: action)
+                .accessibilityLabel(Text(title))
+                .accessibilityValue(Text(isOn ? "On" : "Off"))
         }
     }
 }
@@ -954,10 +957,39 @@ struct ShortcutsSheet: View {
     ]
 
     var body: some View {
-        SheetCard(title: "Keyboard Shortcuts", subtitle: "Everything is one keystroke away", icon: "keyboard", width: 640) {
+        SheetCard(title: "Keyboard Shortcuts", subtitle: "Defaults and customization", icon: "keyboard", width: 640) {
             ScrollView(.vertical, showsIndicators: false) {
                 VStack(alignment: .leading, spacing: 16) {
                     Button("Customize Shortcuts…") { state.activeSheet = .keyboardCustomization }
+                    let custom = KeyboardBindings.overrides
+                    if !custom.isEmpty {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("Your Custom Shortcuts")
+                                .font(Theme.font(11, .bold))
+                                .textCase(.uppercase)
+                                .kerning(0.8)
+                                .foregroundColor(Color.white.opacity(0.40))
+                            VStack(spacing: 0) {
+                                let keys = custom.keys.sorted()
+                                ForEach(Array(keys.enumerated()), id: \.offset) { idx, title in
+                                    HStack {
+                                        Text(title)
+                                            .font(Theme.font(13, .regular))
+                                            .foregroundColor(Color.white.opacity(0.82))
+                                        Spacer()
+                                        KeyCap(custom[title]?.label ?? "—")
+                                    }
+                                    .padding(.horizontal, 12)
+                                    .frame(height: 34)
+                                    if idx < keys.count - 1 {
+                                        Rectangle().fill(Color.white.opacity(0.055)).frame(height: 1)
+                                    }
+                                }
+                            }
+                            .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.white.opacity(0.04)))
+                            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Color.white.opacity(0.07), lineWidth: 1))
+                        }
+                    }
                     ForEach(groups, id: \.0) { group, rows in
                         VStack(alignment: .leading, spacing: 6) {
                             Text(group)

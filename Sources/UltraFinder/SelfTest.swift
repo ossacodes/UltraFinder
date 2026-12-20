@@ -1,6 +1,8 @@
 import Foundation
 import AppKit
 import PDFKit
+import CoreImage
+import Darwin
 
 /// Built-in verification suite (`UltraFinder --selftest`). Exercises the demo
 /// library, navigation, file operations, search and live filesystem helpers
@@ -294,6 +296,7 @@ enum SelfTest {
         }
         do { try localChecks(tmpRoot) } catch { check("Local operations: \(error)",false) }
         do { try artworkChecks(tmpRoot) } catch { check("Media operations: \(error)",false) }
+        do { try regressionChecks() } catch { check("Regression checks: \(error)",false) }
         try? fm.removeItem(at: tmpRoot)
 
         let snapshot = FileSystemService.networkSnapshot()
@@ -451,6 +454,9 @@ extension SelfTest {
         check("Native saved search reads query and scope", native.query == query && native.scopes == [base.path])
         let nativeResults = try native.results(hidden: false)
         check("Native saved search executes through Spotlight", nativeResults.isEmpty)
+        let positiveNative = try NativeSmartFolder(query: "kMDItemFSName == 'Terminal.app'", scopes: ["/System/Applications"]).results(hidden: false)
+        check("Native saved search returns a positive Spotlight match",
+              positiveNative.contains { $0.name == "Terminal.app" })
         let exported = base.appendingPathComponent("Export.savedSearch")
         let exportSearch = FolderSearch(name: "Export", directory: base, text: "UltraFinder-No-Match", scope: .deep)
         try NativeSmartFolder.make(exportSearch).write(to: exported)
@@ -563,6 +569,280 @@ extension SelfTest {
         window.level = .normal
     }
 
+    private static func regressionChecks() throws {
+        print("Regression checks")
+        let fm = FileManager.default
+        let savedTrashJournal = TrashJournal.entries
+        defer { TrashJournal.save(savedTrashJournal) }
+        let root = fm.temporaryDirectory.appendingPathComponent("ultrafinder-regression-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+
+        // Case-only renames work on the default case-insensitive APFS volume.
+        let caseFile = root.appendingPathComponent("case.txt")
+        try Data("case".utf8).write(to: caseFile)
+        do {
+            let renamed = try FileSystemService.rename(caseFile, to: "Case.txt")
+            let names = try fm.contentsOfDirectory(atPath: root.path)
+            check("Case-only rename updates the filename spelling",
+                  renamed.lastPathComponent == "Case.txt" && names.contains("Case.txt") && !names.contains("case.txt"))
+        } catch {
+            check("Case-only rename updates the filename spelling", false)
+        }
+        let batchFile = root.appendingPathComponent("batch.txt")
+        try Data("batch".utf8).write(to: batchFile)
+        let casePlan = try RenameRule(style: .replace, text: "Batch", find: "batch").plan([batchFile])
+        let caseBatchApplied = (try? FileMove.apply(casePlan)) != nil
+        check("Batch case-only rename applies",
+              caseBatchApplied && fm.fileExists(atPath: root.appendingPathComponent("Batch.txt").path))
+
+        // Folder names with dots keep the whole name and use Finder-style copy suffixes.
+        let dotted = try FileSystemService.createFolder(in: root, named: "Folder.v1")
+        _ = try FileSystemService.createFolder(in: root, named: "Folder.v1")
+        let names = try fm.contentsOfDirectory(atPath: root.path)
+        check("Dotted folder collision keeps the complete folder name", names.contains("Folder.v1 2"))
+        do {
+            let duplicated = try FileSystemService.duplicate(dotted)
+            check("Dotted folder duplicate keeps the complete folder name", duplicated.lastPathComponent == "Folder.v1 copy")
+        } catch {
+            check("Dotted folder duplicate keeps the complete folder name", false)
+        }
+
+        // Multiple selected items must compress into one archive at its root.
+        let first = root.appendingPathComponent("first.txt")
+        let second = root.appendingPathComponent("second.txt")
+        try Data("first".utf8).write(to: first)
+        try Data("second".utf8).write(to: second)
+        if let zip = try? FileSystemService.compress([first, second], in: root) {
+            let extracted = try FileSystemService.extractZip(zip)
+            let inside = try fm.contentsOfDirectory(atPath: extracted.path)
+            check("Compressing multiple items creates one archive with both files",
+                  inside.contains("first.txt") && inside.contains("second.txt"))
+            try? fm.removeItem(at: extracted)
+        } else {
+            check("Compressing multiple items creates one archive with both files", false)
+        }
+
+        // Move-merge consumes the source folder and undo recreates it.
+        let moveSource = try FileSystemService.createFolder(in: root, named: "Move Source")
+        let moveTarget = try FileSystemService.createFolder(in: root, named: "Move Target")
+        try Data("source".utf8).write(to: moveSource.appendingPathComponent("same.txt"))
+        try Data("target".utf8).write(to: moveTarget.appendingPathComponent("same.txt"))
+        try Data("new".utf8).write(to: moveSource.appendingPathComponent("new.txt"))
+        let moveMerge = try ConflictResolution.merge(moveSource, into: moveTarget, move: true)
+        check("Move-merge removes the emptied source folder and preserves both conflicts",
+              !fm.fileExists(atPath: moveSource.path) &&
+              (try? String(contentsOf: moveTarget.appendingPathComponent("same.txt"), encoding: .utf8)) == "target" &&
+              (try? String(contentsOf: moveTarget.appendingPathComponent("same 2.txt"), encoding: .utf8)) == "source" &&
+              fm.fileExists(atPath: moveTarget.appendingPathComponent("new.txt").path))
+        _ = try UndoRecord(moves: moveMerge.moves, created: moveMerge.created).restore()
+        check("Undo restores a move-merged source folder",
+              fm.fileExists(atPath: moveSource.path) &&
+              FileSystemService.countChildren(of: moveSource, includeHidden: false) == 2)
+
+        // Hash/folder and dangling-symlink edge cases.
+        check("SHA-256 of a folder is unavailable", FileSystemService.sha256(of: dotted) == nil)
+        let broken = root.appendingPathComponent("broken-link")
+        try fm.createSymbolicLink(at: broken, withDestinationURL: root.appendingPathComponent("missing-target"))
+        let unique = FileSystemService.uniqueURL(for: "broken-link", in: root)
+        check("Unique names treat dangling symlinks as occupied", unique.lastPathComponent != "broken-link")
+
+        // ACL editor can clear an extended ACL.
+        let aclFile = root.appendingPathComponent("acl.txt")
+        try Data("acl".utf8).write(to: aclFile)
+        let chmod = Process()
+        chmod.executableURL = URL(fileURLWithPath: "/bin/chmod")
+        chmod.arguments = ["+a", "\(NSUserName()) allow read", aclFile.path]
+        try chmod.run()
+        chmod.waitUntilExit()
+        let aclBefore = try FileACL.read(aclFile)
+        if !aclBefore.isEmpty {
+            let aclTarget = root.appendingPathComponent("acl-target.txt")
+            try Data("target".utf8).write(to: aclTarget)
+            try FileACL.write(aclBefore, to: aclTarget)
+            let aclCopied = try FileACL.read(aclTarget)
+            check("ACL text writes through to another file", aclCopied == aclBefore)
+            try FileACL.write("", to: aclFile)
+            let cleared = try FileACL.read(aclFile)
+            check("Clearing ACL text removes the extended ACL", cleared.isEmpty)
+        } else {
+            check("ACL text writes through to another file", false)
+            check("Clearing ACL text removes the extended ACL", false)
+        }
+
+        // Bulk tag edits must preserve existing Finder tag colors.
+        let tagFile = root.appendingPathComponent("tags.txt")
+        try Data("tags".utf8).write(to: tagFile)
+        let tagAttribute = "com.apple.metadata:_kMDItemUserTags"
+        let seeded = ["UF Keep\n2", "UF Old\n4", "UF Other\n0"] as [NSString]
+        let seededData = try PropertyListSerialization.data(fromPropertyList: seeded, format: .binary, options: 0)
+        let setResult = seededData.withUnsafeBytes {
+            setxattr(tagFile.path, tagAttribute, $0.baseAddress, $0.count, 0, 0)
+        }
+        if setResult == 0 {
+            try FinderTags.edit([tagFile], adding: ["UF New"], removing: ["UF Old"])
+            let tags = try TagMaintenance.tags(tagFile)
+            let names = tags.map(TagMaintenance.name)
+            check("Bulk tag edits preserve colors of untouched tags",
+                  tags.contains("UF Keep\n2") && tags.contains("UF Other\n0") &&
+                  names.contains("UF New") && !names.contains("UF Old"))
+        } else {
+            check("Bulk tag edits preserve colors of untouched tags", false)
+        }
+
+        // Sidebar reorder down must insert before the target, not after it.
+        let rows = SidebarOrdering.moving(.downloads, before: .desktop, in: SidebarLocation.favourites)
+        check("Sidebar reorder downward inserts before the target",
+              rows == [.documents, .downloads, .desktop, .applications])
+
+        // Demo cut/paste into the cut folder must not detach the subtree.
+        let demo = AppState(arguments: ["UF", "--demo"])
+        demo.selectLocation(.downloads)
+        demo.openDemoFolder(named: "PulseBoard", recordHistory: false)
+        demo.selectByName("src")
+        demo.cutSelected()
+        demo.openDemoFolder(named: "src", recordHistory: false)
+        demo.paste()
+        demo.selectLocation(.downloads)
+        demo.openDemoFolder(named: "PulseBoard", recordHistory: false)
+        check("Demo cut/paste into a descendant never removes the folder tree",
+              demo.items.contains(where: { $0.name == "src" }))
+        check("Rejected demo cut keeps the cut clipboard", demo.clipboard != nil)
+
+        // Tab reorder must behave the same in both drag directions.
+        let tabState = AppState(arguments: ["UF", "--demo"])
+        tabState.newTab()
+        tabState.newTab()
+        let tabIDs = tabState.tabs.map(\.id)
+        if tabIDs.count == 3 {
+            let moved = TabOrdering.moving(tabIDs[0], before: tabIDs[2], in: tabState.tabs)
+            check("Tab reorder downward inserts before the target",
+                  moved.map(\.id) == [tabIDs[1], tabIDs[0], tabIDs[2]])
+        } else {
+            check("Tab reorder downward inserts before the target", false)
+        }
+
+        // Per-folder view options now persist for Demo Library folders too.
+        let views = AppState(arguments: ["UF", "--demo"])
+        views.openDemoFolder(named: "Atlas", recordHistory: false)
+        views.layout = ViewOptions(group: .kind, iconSize: 88)
+        views.rememberView()
+        views.layoutPath = nil
+        views.layout = ViewOptions()
+        views.restoreView()
+        check("Demo folder view options persist",
+              views.layout.group == .kind && views.layout.iconSize == 88)
+        views.savePositions(["item": IconPosition(x: 12, y: 34)])
+        views.cleanUpIcons()
+        check("Clean Up Icons clears this folder's saved positions",
+              views.positions().isEmpty && views.positionsRevision > 0)
+
+        // Demo session tabs restore, and a missing active live folder falls
+        // back to the first surviving tab instead of dropping the window.
+        let demoSource = AppState(arguments: ["UF", "--demo"])
+        demoSource.openDemoFolder(named: "PulseBoard", recordHistory: false)
+        let demoTabs = demoSource.snapshotTabs()
+        let demoRestored = AppState(arguments: ["UF", "--demo"])
+        let demoOK = demoRestored.restoreSessionTabs(demoTabs, active: demoSource.activeTabID!)
+        check("Demo tab sessions restore with their folder",
+              demoOK && demoRestored.displayTitle == "PulseBoard")
+        let validEntry = HistoryEntry(mode: .live, location: .home, demoNodeID: nil, liveURL: root,
+                                      displayTitle: root.lastPathComponent)
+        let missingEntry = HistoryEntry(mode: .live, location: .home, demoNodeID: nil,
+                                        liveURL: root.appendingPathComponent("missing"),
+                                        displayTitle: "missing")
+        let goodTab = BrowserTab(id: UUID(), entry: validEntry, history: [validEntry], historyIndex: 0)
+        let missingTab = BrowserTab(id: UUID(), entry: missingEntry, history: [missingEntry], historyIndex: 0)
+        let fallback = AppState(arguments: ["UF", "--live"])
+        let fallbackOK = fallback.restoreSessionTabs([missingTab, goodTab], active: missingTab.id)
+        check("Missing active session tab falls back to a surviving tab",
+              fallbackOK && fallback.activeTabID == goodTab.id)
+
+        // Native saved-search export honors the Save panel's Replace choice.
+        let savedTarget = root.appendingPathComponent("Existing.savedSearch")
+        try Data("old".utf8).write(to: savedTarget)
+        let replacement = NativeSmartFolder(query: "kMDItemFSName == 'replacement'", scopes: ["/"])
+        var defaultWriteFailed = false
+        do { try replacement.write(to: savedTarget) } catch { defaultWriteFailed = true }
+        check("Saved-search write refuses accidental overwrite by default", defaultWriteFailed)
+        try replacement.write(to: savedTarget, overwrite: true)
+        let overwrittenQuery = try NativeSmartFolder.read(savedTarget).query
+        check("Saved-search write honors confirmed overwrite",
+              overwrittenQuery == "kMDItemFSName == 'replacement'")
+
+        // Native export preserves kind filters, including kinds without a
+        // public UTI, and does not silently drop invalid numeric criteria.
+        let designQuery = NativeSmartFolder.make(FolderSearch(name: "Design", kind: .design)).query
+        let designPredicate = FolderSearch(name: "Design", kind: .design).predicate.predicateFormat
+        check("Design kind filter survives Spotlight and native search export",
+              designQuery.contains("*.fig") && designPredicate.contains("*.fig"))
+        let spreadsheetQuery = NativeSmartFolder.make(FolderSearch(name: "Sheet", kind: .spreadsheet)).query
+        check("Spreadsheet kind filter uses a Spotlight type and CSV extension",
+              spreadsheetQuery.contains("public.spreadsheet") && spreadsheetQuery.contains("*.csv"))
+        let codeQuery = NativeSmartFolder.make(FolderSearch(name: "Code", kind: .code)).query
+        check("Code kind filter covers JSON and other non-source UTI types",
+              codeQuery.contains("*.json") && codeQuery.contains("*.swift"))
+        let imported = NativeSmartFolder(query: "kMDItemFSName == 'base-query'", scopes: ["/tmp"])
+        var refined = FolderSearch(name: "Imported", scope: .mac, rules: SearchRules(tag: "Blue"))
+        refined.native = imported
+        let combined = NativeSmartFolder.make(refined)
+        check("Native search refinements AND with the imported query and keep its scope",
+              combined.query.contains("base-query") && combined.query.contains("kMDItemUserTags") &&
+              combined.scopes == ["/tmp"])
+        var unchanged = FolderSearch(name: "Imported", scope: .mac)
+        unchanged.native = imported
+        check("Unedited imported query is preserved", NativeSmartFolder.make(unchanged) == imported)
+        var badRules = SearchRules()
+        badRules.criteria = [.init(field: .width, value: "wide")]
+        let badQuery = NativeSmartFolder.make(FolderSearch(name: "Bad", rules: badRules)).query
+        let badPredicate = SearchRules().criterionPredicate(.init(field: .width, value: "wide"))?.predicateFormat ?? ""
+        check("Invalid numeric criteria match nothing instead of broadening search",
+              badQuery.contains("__UltraFinder_Invalid_Numeric_Criterion__") &&
+              badPredicate.contains("__UltraFinder_Invalid_Numeric_Criterion__"))
+        let scopeState = AppState(arguments: ["UF", "--demo"])
+        scopeState.searchScope = .mac
+        scopeState.rules.criteria = [.init(field: .name, value: "x")]
+        scopeState.setSearchScope(.folder)
+        check("Leaving This Mac clears Spotlight-only advanced criteria",
+              scopeState.rules.criteria.isEmpty)
+
+        // Shortcut recording normalizes shifted punctuation and respects
+        // shortcuts of menu commands that are not customizable.
+        if let cg = CGEvent(keyboardEventSource: nil, virtualKey: 47, keyDown: true) {
+            cg.flags = .maskShift
+            if let shifted = NSEvent(cgEvent: cg) {
+                check("Shifted punctuation normalizes for shortcut matching",
+                      KeyboardBindings.canonicalKey(for: shifted) == ".")
+            } else {
+                check("Shifted punctuation normalizes for shortcut matching", false)
+            }
+        } else {
+            check("Shifted punctuation normalizes for shortcut matching", false)
+        }
+        let menuChords = KeyboardBindings.menuChordMap(excluding: "Duplicate")
+        check("Shortcut conflict check reserves non-customizable menu shortcuts",
+              menuChords[KeyChord("q", [.command])] == "Quit UltraFinder" &&
+              menuChords[KeyChord("k", [.command])] == "Command Palette")
+
+        // A mode-000 file must be repairable by its owner.
+        let locked = root.appendingPathComponent("locked.txt")
+        try Data("locked".utf8).write(to: locked)
+        let originalMode = try FileAccess.read(locked)
+        defer { try? fm.setAttributes([.posixPermissions: originalMode], ofItemAtPath: locked.path) }
+        try FileAccess.change(locked, mode: 0o000, original: originalMode)
+        if (try? FileAccess.read(locked)) == 0o000 {
+            do {
+                try FileAccess.change(locked, mode: originalMode, original: 0o000)
+                let repaired = try FileAccess.read(locked)
+                check("Permissions editor repairs an owner mode-000 file", repaired == originalMode)
+            } catch {
+                check("Permissions editor repairs an owner mode-000 file", false)
+            }
+        } else {
+            check("Permissions editor repairs an owner mode-000 file", false)
+        }
+    }
+
     private static func artworkChecks(_ root: URL) throws {
         print("Icons, Quick Look and Quick Actions")
         let source = root.appendingPathComponent("Photo.png")
@@ -580,6 +860,63 @@ extension SelfTest {
         let cropPixels = NSBitmapImageRep(data: try Data(contentsOf: cropped))
         check("Crop exports requested dimensions", cropPixels?.pixelsWide == 80 && cropPixels?.pixelsHigh == 46)
         check("Invalid crop rejected", (try? ImageTools.export(source, crop: ImageCrop(left: 0.8, right: 0.2))) == nil)
+
+        // A vertical color gradient proves the crop's top coordinate is not
+        // accidentally flipped: the top half must stay red, not blue.
+        let gradient = CIFilter(name: "CILinearGradient", parameters: [
+            "inputPoint0": CIVector(x: 0, y: 0),
+            "inputPoint1": CIVector(x: 0, y: 100),
+            "inputColor0": CIColor(red: 0, green: 0, blue: 1),
+            "inputColor1": CIColor(red: 1, green: 0, blue: 0)
+        ])!
+        let gradientImage = gradient.outputImage!.cropped(to: CGRect(x: 0, y: 0, width: 80, height: 100))
+        let gradientCG = CIContext().createCGImage(gradientImage, from: gradientImage.extent)!
+        let gradientURL = root.appendingPathComponent("Gradient.png")
+        let gradientData = NSBitmapImageRep(cgImage: gradientCG).representation(using: .png, properties: [:])!
+        try gradientData.write(to: gradientURL)
+        let topHalf = try ImageTools.export(gradientURL, crop: ImageCrop(left: 0, top: 0, right: 1, bottom: 0.5))
+        let topCI = CIImage(contentsOf: topHalf)!
+        let average = CIFilter(name: "CIAreaAverage", parameters: [
+            kCIInputImageKey: topCI, kCIInputExtentKey: CIVector(cgRect: topCI.extent)
+        ])!
+        var averagePixel = [UInt8](repeating: 0, count: 4)
+        CIContext().render(average.outputImage!, toBitmap: &averagePixel, rowBytes: 4,
+                           bounds: CGRect(x: 0, y: 0, width: 1, height: 1), format: .RGBA8,
+                           colorSpace: CGColorSpaceCreateDeviceRGB())
+        check("Crop preserves the top-edge orientation", averagePixel[0] > averagePixel[2] + 50)
+
+        // Vision model initialization can take a long time (and has hung in
+        // Apple's ANE compiler on some boots). Keep the default self-test
+        // deterministic; run the Vision check explicitly with
+        // UF_VISION_SELFTEST=1 for release/media audits.
+        if ProcessInfo.processInfo.environment["UF_VISION_SELFTEST"] == "1" {
+            let subjectURL = root.appendingPathComponent("Subject.png")
+            let subject = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 160, pixelsHigh: 92, bitsPerSample: 8,
+                                           samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                                           colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+            NSGraphicsContext.saveGraphicsState()
+            if let context = NSGraphicsContext(bitmapImageRep: subject) {
+                NSGraphicsContext.current = context
+                NSColor(deviceRed: 0.1, green: 0.3, blue: 0.9, alpha: 1).setFill()
+                NSRect(x: 0, y: 0, width: 160, height: 92).fill()
+                NSColor(deviceRed: 0.9, green: 0.15, blue: 0.1, alpha: 1).setFill()
+                NSRect(x: 22, y: 22, width: 50, height: 48).fill()
+                NSColor(deviceRed: 0.1, green: 0.75, blue: 0.35, alpha: 1).setFill()
+                NSBezierPath(ovalIn: NSRect(x: 96, y: 25, width: 42, height: 42)).fill()
+            }
+            NSGraphicsContext.restoreGraphicsState()
+            try subject.representation(using: .png, properties: [:])!.write(to: subjectURL)
+            if let removed = try? ImageTools.export(subjectURL, removeBackground: true),
+               let removedRep = NSBitmapImageRep(data: try Data(contentsOf: removed)) {
+                let cornerAlpha = removedRep.colorAt(x: 0, y: 0)?.alphaComponent ?? 1
+                check("Background removal exports a transparent PNG",
+                      removedRep.hasAlpha && cornerAlpha < 0.1 && removedRep.pixelsWide == 160 && removedRep.pixelsHigh == 92)
+            } else {
+                check("Background removal exports a transparent PNG", false)
+            }
+        } else {
+            print("  – Background removal check skipped (set UF_VISION_SELFTEST=1 to include it).")
+        }
         let marquee = MarqueeGeometry.rect(CGPoint(x: 30, y: 30), CGPoint(x: 5, y: 5))
         check("Marquee selects intersecting items in either direction",
               MarqueeGeometry.hits(marquee, frames: ["a": CGRect(x: 8, y: 8, width: 10, height: 10),
@@ -597,8 +934,26 @@ extension SelfTest {
         check("HEIC export preserves image dimensions", heicPixels?.pixelsWide == 160 && heicPixels?.pixelsHigh == 92)
         let pdf = try MediaExport.pdf.run([source,rotated])
         check("Create two-page PDF",PDFDocument(url:pdf)?.pageCount == 2)
+        if let document = PDFDocument(url: pdf), let page = document.page(at: 0),
+           let tiff = page.thumbnail(of: NSSize(width: 160, height: 92), for: .mediaBox).tiffRepresentation,
+           let rep = NSBitmapImageRep(data: tiff),
+           let color = rep.colorAt(x: rep.pixelsWide / 2, y: rep.pixelsHigh / 2) {
+            check("Image PDF page contains the source image",
+                  color.blueComponent > 0.5 && color.redComponent < 0.5)
+        } else {
+            check("Image PDF page contains the source image", false)
+        }
         let merged = try MediaExport.pdf.run([pdf,jpeg])
         check("Merge PDF and image in order",PDFDocument(url:merged)?.pageCount == 3)
+        if let document = PDFDocument(url: merged), let page = document.page(at: 0),
+           let tiff = page.thumbnail(of: NSSize(width: 160, height: 92), for: .mediaBox).tiffRepresentation,
+           let rep = NSBitmapImageRep(data: tiff),
+           let color = rep.colorAt(x: rep.pixelsWide / 2, y: rep.pixelsHigh / 2) {
+            check("Merged PDF keeps image page content",
+                  color.blueComponent > 0.5 && color.redComponent < 0.5)
+        } else {
+            check("Merged PDF keeps image page content", false)
+        }
         let stroke = InkStroke(page:0,color:.red,points:[CGPoint(x:0.1,y:0.5),CGPoint(x:0.9,y:0.5)])
         let marked = try AnnotationExport.save(url:source,strokes:[stroke])
         let markedRep = NSBitmapImageRep(data:try Data(contentsOf:marked))
@@ -613,8 +968,11 @@ extension SelfTest {
         check("PDF markup saves a separate ink annotation",PDFDocument(url:markedPDF)?.page(at:0)?.annotations.count == 1 && PDFDocument(url:pdf)?.page(at:0)?.annotations.count == 0)
         check("Image original unchanged",(try? Data(contentsOf:source)) == original)
         let testFolder = try FileSystemService.createFolder(in:root,named:"Artwork")
-        guard let icon = FolderArtwork(angle:45,symbol:"star.fill",side:256).render() else { check("Render icon",false); return }
-        check("High resolution icon renders",icon.representations.first?.pixelsWide == 512)
+        // The Icon editor renders at side 512. ImageRenderer's scale setting
+        // is not reliable on every display/toolchain combination, so verify
+        // the actual production path by rendering at the production size.
+        guard let icon = FolderArtwork(angle:45,symbol:"star.fill",side:512).render() else { check("Render icon",false); return }
+        check("High resolution icon renders", icon.representations.contains { $0.pixelsWide >= 512 })
         check("Custom icon installed",NSWorkspace.shared.setIcon(icon,forFile:testFolder.path,options:[]))
         check("Custom icon detected in listing",FileSystemService.makeItem(url:testFolder,includeHidden:false)?.customIcon == true)
         check("Restore default icon",NSWorkspace.shared.setIcon(nil,forFile:testFolder.path,options:[]) && FileSystemService.makeItem(url:testFolder,includeHidden:false)?.customIcon == false)

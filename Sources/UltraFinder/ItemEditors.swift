@@ -128,7 +128,7 @@ struct IconEditor: View {
         guard NSWorkspace.shared.setIcon(image, forFile: url.path, options: []) else {
             error = "You don’t have permission to change this icon."; return
         }
-        state.loadCurrent()
+        if !state.upsertLiveItems([url]) { state.refreshAfterDrop() }
         dismiss()
     }
 }
@@ -136,10 +136,7 @@ struct IconEditor: View {
 enum FinderTags {
     static func edit(_ urls: [URL], adding: [String], removing: Set<String>) throws {
         for url in urls {
-            let current = try URL(fileURLWithPath: url.path).resourceValues(forKeys: [.tagNamesKey]).tagNames ?? []
-            var tags = current.filter { !removing.contains($0) }
-            for tag in adding where !tag.isEmpty && !tags.contains(tag) { tags.append(tag) }
-            try (url as NSURL).setResourceValue(tags, forKey: .tagNamesKey)
+            try TagMaintenance.edit(url, adding: adding, removing: removing)
         }
     }
 }
@@ -184,14 +181,14 @@ struct TagEditor: View {
                         try FinderTags.edit(urls, adding: adding.sorted(), removing: removing)
                         let tags = adding.subtracting(state.sidebarTags)
                         state.customTags.append(contentsOf: tags.sorted())
-                        state.loadCurrent()
+                        if !state.refreshLiveTags(for: urls) { state.refreshAfterDrop() }
                         dismiss()
                     } catch { self.error = error.localizedDescription }
                 }.keyboardShortcut(.defaultAction)
             }
         }.padding(22).frame(width: 380)
         .onAppear {
-            let sets = urls.map { Set((try? $0.resourceValues(forKeys:[.tagNamesKey]).tagNames) ?? []) }
+            let sets = urls.map { Set(((try? TagMaintenance.tags($0)) ?? []).map(TagMaintenance.name)) }
             if let first = sets.first { existing = sets.dropFirst().reduce(first) { $0.intersection($1) } }
         }
     }
@@ -231,13 +228,37 @@ enum FileAccess {
 
     static func change(_ url: URL, mode: Int, original: Int) throws {
         let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
-        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EACCES) }
-        defer { close(fd) }
+        if fd >= 0 {
+            defer { close(fd) }
+            var info = stat()
+            guard fstat(fd, &info) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EACCES) }
+            let current = Int(info.st_mode) & 0o7777
+            let desired = (original & 0o7000) | (mode & 0o777)
+            // Allow a no-op retry when a previous apply changed the mode but a
+            // later step (for example an ACL write) failed.
+            guard current == original || current == desired else {
+                throw FileSystemError.generic("Permissions changed. Reopen this panel and try again.")
+            }
+            guard fchmod(fd, mode_t(desired)) == 0 else {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EACCES)
+            }
+            return
+        }
+        // A mode-000 file cannot be opened read-only, even by its owner. Fall
+        // back to lstat + chmod so the permissions editor can repair it.
+        guard errno == EACCES else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EACCES)
+        }
         var info = stat()
-        guard fstat(fd, &info) == 0, Int(info.st_mode) & 0o7777 == original else {
+        guard lstat(url.path, &info) == 0, (info.st_mode & S_IFMT) != S_IFLNK else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EACCES)
+        }
+        let current = Int(info.st_mode) & 0o7777
+        let desired = (original & 0o7000) | (mode & 0o777)
+        guard current == original || current == desired else {
             throw FileSystemError.generic("Permissions changed. Reopen this panel and try again.")
         }
-        guard fchmod(fd, mode_t((original & 0o7000) | (mode & 0o777))) == 0 else {
+        guard chmod(url.path, mode_t(desired)) == 0 else {
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EACCES)
         }
     }

@@ -150,7 +150,7 @@ struct MarkupEditor: View {
                                                        style:StrokeStyle(lineWidth:InkStroke.width(size),lineCap:.round,lineJoin:.round))
                                     }
                                 }
-                            }.contentShape(Rectangle()).gesture(DragGesture(minimumDistance: 1)
+                            }.contentShape(Rectangle()).gesture(DragGesture(minimumDistance: 0)
                                 .onChanged { value in
                                     if line == nil { line = InkStroke(page:page,color:NSColor(color),points:[],tool:tool,text:labelText) }
                                     line?.points.append(CGPoint(x:min(1,max(0,value.location.x/geo.size.width)),y:min(1,max(0,value.location.y/geo.size.height))))
@@ -175,7 +175,7 @@ struct MarkupEditor: View {
                     do {
                         let result = try AnnotationExport.save(url:url,strokes:strokes)
                         state.recordMoves(created:[result])
-                        state.refreshAfterDrop()
+                        if !state.upsertLiveItems([result]) { state.refreshAfterDrop() }
                         state.showToast("Saved \(result.lastPathComponent)")
                         dismiss()
                     } catch { self.error = error.localizedDescription }

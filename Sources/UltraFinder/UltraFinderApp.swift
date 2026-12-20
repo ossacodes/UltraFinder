@@ -129,11 +129,8 @@ private struct TabBarView: View {
                         .onDrop(of: [.text], delegate: TabReorderDelegate(state: state, target: tab.id))
                         .contextMenu {
                             Button("Move Tab to New Window") {
-                                if let url = tab.entry.liveURL {
-                                    AppDelegate.shared.newWindow(at: url)
-                                    state.closeTab(tab.id)
-                                }
-                            }.disabled(state.tabs.count < 2 || tab.entry.liveURL == nil)
+                                AppDelegate.shared.moveTabToNewWindow(tab.id, from: state)
+                            }.disabled(state.tabs.count < 2)
                             Button("Close Other Tabs") {
                                 state.selectTab(tab.id)
                                 state.tabs.removeAll { $0.id != tab.id }
@@ -185,15 +182,34 @@ struct MainWindowView: View {
 
 final class UltraWindow: NSWindow {
     var browser: AppState?
-    static var active: AppState { (NSApp.mainWindow as? UltraWindow)?.browser ?? AppState.shared }
+    private(set) static weak var lastActive: UltraWindow?
+    static var active: AppState {
+        if let browser = (NSApp.mainWindow as? UltraWindow)?.browser { return browser }
+        // Get Info and other auxiliary windows can briefly be key/main. Menu
+        // commands must still target the browser that opened them.
+        if let browser = lastActive?.browser { return browser }
+        return AppState.shared
+    }
+    override func becomeKey() {
+        super.becomeKey()
+        Self.lastActive = self
+    }
     override func becomeMain() {
         super.becomeMain()
+        Self.lastActive = self
         browser?.syncLibrary()
     }
     override func close() {
         browser?.stopBrowsing()
         super.close()
         AppDelegate.shared?.windows.removeAll { $0 === self }
+        if let app = AppDelegate.shared, !app.isTerminating, app.windows.isEmpty,
+           UserDefaults.standard.bool(forKey: "uf.restoreWindows") {
+            // The final window was closed by the user; do not resurrect an
+            // older saved session on the next launch. During Cmd-Q/Quit the
+            // session is captured before AppKit tears the windows down.
+            try? SessionStore.save([])
+        }
     }
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { true }
@@ -274,14 +290,48 @@ final class DragNSView: NSView {
 final class AppDelegate: NSObject, NSApplicationDelegate {
     static var shared: AppDelegate!
     var windows: [UltraWindow] = []
+    var isTerminating = false
+    private var savedSessionOnTerminate = false
     var mainWindow: UltraWindow? { NSApp.mainWindow as? UltraWindow ?? windows.last }
 
     func newWindow(at folder: URL? = nil) {
         let source = UltraWindow.active
         var args = ["UltraFinder", "--view=" + source.viewMode.rawValue]
-        if let url = folder ?? source.currentBrowsingURL { args += ["--live", "--open-live=" + url.path] }
-        else { args.append(source.mode == .demo ? "--demo" : "--live") }
+        let startupPath = UserDefaults.standard.string(forKey: "uf.startupFolder")
+        var startupDirectory: URL?
+        if let startupPath {
+            var isDirectory: ObjCBool = false
+            if FileManager.default.fileExists(atPath: startupPath, isDirectory: &isDirectory), isDirectory.boolValue {
+                startupDirectory = URL(fileURLWithPath: startupPath, isDirectory: true)
+            }
+        }
+        if let url = folder ?? startupDirectory ?? source.currentBrowsingURL {
+            args += ["--live", "--open-live=" + url.path]
+        } else {
+            args.append(source.mode == .demo ? "--demo" : "--live")
+        }
         openMainWindow(args: args, browser: AppState(arguments: args))
+    }
+
+    /// Move one tab (with its history, search and view state) to its own
+    /// window. The active tab is saved first so the current entry is current.
+    func moveTabToNewWindow(_ id: UUID, from state: AppState) {
+        state.saveSessionTab()
+        guard let tab = state.tabs.first(where: { $0.id == id }), state.tabs.count > 1 else { return }
+        let args: [String]
+        if tab.entry.mode == .live, let url = tab.entry.liveURL,
+           FileManager.default.fileExists(atPath: url.path) {
+            args = ["UltraFinder", "--live", "--open-live=" + url.path]
+        } else {
+            args = ["UltraFinder", "--demo"]
+        }
+        let browser = AppState(arguments: args)
+        guard browser.restoreSessionTabs([tab], active: tab.id) else {
+            state.showToast("The tab’s folder is no longer available.", symbol: "exclamationmark.triangle")
+            return
+        }
+        openMainWindow(args: args, browser: browser)
+        state.closeTab(id)
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -306,6 +356,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         KeyHandler.shared.install()
+        if args.contains("--ui-selftest") {
+            Task { @MainActor in
+                let passed = await UISelfTest.run()
+                exit(passed ? 0 : 1)
+            }
+            return
+        }
         AppState.shared.cleanExpiredTrash()
 
         if args.contains(where: { $0.hasPrefix("--screenshot=") || $0 == "--fresh" }) {
@@ -317,7 +374,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         scheduleCaptureIfRequested(args: args)
     }
 
-    func applicationWillTerminate(_ notification: Notification) { saveSessions() }
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        isTerminating = true
+        // Capture sessions before AppKit closes the windows for termination.
+        saveSessions()
+        savedSessionOnTerminate = true
+        return .terminateNow
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        if !savedSessionOnTerminate { saveSessions() }
+    }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 
@@ -342,8 +409,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if isDir.boolValue {
                 state.openLiveFolder(url)
             } else {
+                // The folder load is asynchronous; queue the selection so it
+                // is applied once the items arrive.
+                state.pendingSelectName = url.lastPathComponent
                 state.openLiveFolder(url.deletingLastPathComponent())
-                state.selectByName(url.lastPathComponent)
             }
         }
     }
@@ -488,7 +557,10 @@ final class MenuTarget: NSObject {
         guard let destination = AppDelegate.shared.mainWindow, let browser = destination.browser else { return }
         for window in AppDelegate.shared.windows where window !== destination {
             guard let other = window.browser else { continue }
-            for tab in other.tabs {
+            // Persist the source window's active entry/history before copying;
+            // otherwise merging restored the folder where its tab was opened.
+            let sourceTabs = other.snapshotTabs()
+            for tab in sourceTabs {
                 let copy = BrowserTab(id: UUID(), entry: tab.entry, history: tab.history, historyIndex: tab.historyIndex, search: tab.search, view: tab.view)
                 browser.tabs.append(copy)
             }
@@ -700,7 +772,7 @@ enum MainMenuBuilder {
         // Help
         let help = addMenu("Help")
         add(help, "Keyboard Shortcuts", #selector(MenuTarget.openShortcuts(_:)), "/")
-        add(help, "UltraFinder Help", #selector(MenuTarget.openShortcuts(_:)), "?")
+        add(help, "UltraFinder Help", #selector(MenuTarget.openShortcuts(_:)))
 
         return main
     }
@@ -725,9 +797,9 @@ final class KeyHandler {
     func handle(_ event: NSEvent) -> Bool {
         guard let state = (event.window as? UltraWindow)?.browser, event.window?.attachedSheet == nil else { return false }
         let flags = event.modifierFlags.intersection([.command, .shift, .option, .control])
-        let key = event.charactersIgnoringModifiers?.lowercased() ?? ""
+        let key = KeyboardBindings.canonicalKey(for: event) ?? ""
         let keyCode = event.keyCode
-        let editingText = NSApp.keyWindow?.firstResponder is NSTextView
+        let editingText = ((event.window ?? NSApp.keyWindow)?.firstResponder is NSTextView)
 
         // Escape always closes the top-most overlay / sheet first.
         if keyCode == 53 {
@@ -741,12 +813,9 @@ final class KeyHandler {
             return false
         }
 
-        // Let text editors handle their own keys (sheets, palette, search field).
-        if editingText { return false }
-        if state.inlineRenameID != nil { return false }
-        if state.activeSheet != nil { return false }
-
-        // Quick Look is modal: arrows flip through items, Space closes.
+        // Quick Look is modal: arrows flip through items, Space closes. Handle
+        // it before the text-editor guard so a search field that still has
+        // focus cannot swallow Space/arrow keys while the preview is open.
         if state.quickLook != nil {
             switch keyCode {
             case 124: state.stepQuickLook(1); return true
@@ -755,7 +824,19 @@ final class KeyHandler {
             default: return false
             }
         }
+
+        // Let text editors handle their own keys (sheets, palette, search field).
+        if editingText { return false }
+        if state.inlineRenameID != nil { return false }
+        if state.activeSheet != nil { return false }
         if state.showCommandPalette { return false }
+
+        // Cmd-W closes the active tab when there are several tabs, regardless
+        // of whether the "Close Window" menu shortcut was customized.
+        if flags == .command && key == "w", state.tabs.count > 1, let id = state.activeTabID {
+            state.closeTab(id)
+            return true
+        }
 
         if let handled = KeyboardBindings.route(event) { return handled }
 

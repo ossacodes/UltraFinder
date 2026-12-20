@@ -48,6 +48,15 @@ xcrun --sdk macosx swift build
 ```sh
 ./UltraFinder.app/Contents/MacOS/UltraFinder --selftest
 # Includes temporary-file checks for renaming, undo, tags, permissions, media export and icons.
+
+./UltraFinder.app/Contents/MacOS/UltraFinder --ui-selftest
+# Drives a real window with NSEvent keystrokes and mouse clicks: view shortcuts, tabs,
+# history, search typing, inline rename, duplicate/undo/redo, copy/paste, Trash and
+# restore, hidden files, sheets, Quick Look, Get Info, saved-search import and live updates.
+
+UF_VISION_SELFTEST=1 ./UltraFinder.app/Contents/MacOS/UltraFinder --selftest
+# Adds the Vision background-removal check. It is opt-in because Apple's Vision/ANE
+# model initialization can be slow or stall on some boots.
 ```
 
 ### Local Finder features
@@ -162,7 +171,7 @@ All captures are taken by the release `UltraFinder.app` itself (window content o
 - **Folder icon**: drawn procedurally in SwiftUI (`FolderIconView`) — blue gradient back plate with tab, rounded front flap (29 pt top corners), neutral-to-periwinkle glossy top band, inner side shading, rim highlight and soft drop shadow. Artwork is authored on a 124 × 102 pt canvas and scaled to fit (72 pt wide in the icon grid).
 - **Layout** uses 19% of the window width for the sidebar (198 pt at the default size). Grid columns are at least 120 pt apart, with 24 pt insets and 168 pt between consecutive single-row headings.
 - **Performance**: filtering/sorting/grouping is cached in `AppState.refreshDerived()` (rebuilt only when items/search/sort/hidden/deep-results change), so selection and hover never re-sort a live folder. Grid and list cells are equatable views with cell-local hover — only the affected cell redraws — grid sections are lazy, Columns-view children load asynchronously instead of synchronously in `body`, the status-bar volume lookup is cached per folder, and folder child counts use a single shallow directory read with OS-level hidden-file skipping. This removed the visible lag when selecting files in large Live Mac folders (469-item Downloads).
-- **Launch arguments** (handy for testing and capture): `--fresh`, `--live`, `--demo`, `--view=grid|list|columns|gallery`, `--inspector`, `--palette`, `--quicklook`, `--sheet=settings|shortcuts|newfolder|gotofolder`, `--open-demo=NAME`, `--select=NAME`, `--search=QUERY`, `--size=WxH`, `--delay=SECONDS`, `--screenshot=PATH`, `--quit-after-screenshot`, `--selftest`.
+- **Launch arguments** (handy for testing and capture): `--fresh`, `--live`, `--demo`, `--view=grid|list|columns|gallery`, `--inspector`, `--palette`, `--quicklook`, `--sheet=settings|shortcuts|newfolder|gotofolder`, `--open-demo=NAME`, `--select=NAME`, `--search=QUERY`, `--size=WxH`, `--delay=SECONDS`, `--screenshot=PATH`, `--quit-after-screenshot`, `--selftest`, `--ui-selftest`.
 
 ### Source map
 
@@ -180,7 +189,7 @@ All captures are taken by the release `UltraFinder.app` itself (window content o
 | `InspectorView.swift` / `QuickLookOverlay.swift` | Inspector and Quick Look |
 | `Overlays.swift` | Command palette, sheets, virtual location views, empty/loading/error states |
 | `Icons.swift` | Procedural folder icon, sidebar icons, file glyphs, thumbnails |
-| `SelfTest.swift` | 78 automated checks |
+| `SelfTest.swift` / `UISelfTest.swift` | 200+ filesystem, media, search and real-event UI checks |
 
 ---
 

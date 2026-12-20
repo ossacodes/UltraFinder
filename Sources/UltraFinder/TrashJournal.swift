@@ -49,6 +49,26 @@ enum TrashJournal {
 }
 
 extension AppState {
+    /// Deletes already-confirmed items and patches only the affected visible
+    /// rows. The caller owns any confirmation UI.
+    @discardableResult
+    func deletePermanently(_ urls: [URL]) -> Int {
+        var failures = 0
+        var removed = [URL]()
+        for url in urls {
+            do {
+                try FileManager.default.removeItem(at: url)
+                removed.append(url)
+            } catch {
+                failures += 1
+            }
+        }
+        if !removed.isEmpty, !removeVisibleLiveItems(removed) {
+            refreshAfterDrop()
+        }
+        return failures
+    }
+
     func deleteImmediately(_ urls: [URL]) {
         guard !urls.isEmpty else { return }
         let alert = NSAlert()
@@ -57,11 +77,7 @@ extension AppState {
         alert.addButton(withTitle: "Cancel")
         alert.addButton(withTitle: "Delete").hasDestructiveAction = true
         guard alert.runModal() == .alertSecondButtonReturn else { return }
-        var failures = 0
-        for url in urls {
-            do { try FileManager.default.removeItem(at: url) } catch { failures += 1 }
-        }
-        loadCurrent()
+        let failures = deletePermanently(urls)
         showToast(failures == 0 ? "Items deleted" : "\(failures) items couldn’t be deleted")
     }
 

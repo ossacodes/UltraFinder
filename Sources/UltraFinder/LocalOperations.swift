@@ -16,6 +16,10 @@ enum FileClipboard {
     }
     static var isCut: Bool { cutChange == NSPasteboard.general.changeCount }
     static func finishMove() { cutChange = nil }
+    static func clear(_ board: NSPasteboard = .general) {
+        board.clearContents()
+        if board.name == NSPasteboard.general.name { cutChange = nil }
+    }
 }
 
 extension FileSystemService {
@@ -41,7 +45,8 @@ extension AppState {
         do {
             let (folder, moves) = try FileSystemService.group(selectedItems.compactMap(\.url), in: destination)
             recordMoves(moves, created: [folder])
-            loadCurrent()
+            _ = removeVisibleLiveItems(moves.map(\.from))
+            if !upsertLiveItems([folder]) { loadCurrent() }
             showToast("Moved \(moves.count) items into \(folder.lastPathComponent)")
         } catch { showToast(error.localizedDescription, symbol: "exclamationmark.triangle") }
     }

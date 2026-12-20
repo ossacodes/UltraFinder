@@ -26,6 +26,7 @@ final class InfoWindows: NSObject, NSWindowDelegate {
 struct InfoWindowContent: View {
     let item: FileItem
     @EnvironmentObject var state: AppState
+    @State private var editor: ItemEditor?
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
@@ -46,12 +47,17 @@ struct InfoWindowContent: View {
                     if item.isFolder { FolderSizeView(url: url) }
                     if [.image, .video, .audio].contains(item.kind) { MediaMetadata(url: url) }
                     Text(FinderProperties.comment(url)).foregroundStyle(.secondary)
-                    Button("Comments & Extension…") { state.itemEditor = .properties(url) }
-                    Button("Permissions…") { state.itemEditor = .access(url) }
-                    Button("Customize Icon…") { state.itemEditor = .icon(url) }
-                    Button("Tags…") { state.itemEditor = .tags([url]) }
+                    // Present editors on this window; the browser's sheet
+                    // would otherwise appear behind the Get Info window.
+                    Button("Comments & Extension…") { editor = .properties(url) }
+                    Button("Permissions…") { editor = .access(url) }
+                    Button("Customize Icon…") { editor = .icon(url) }
+                    Button("Tags…") { editor = .tags([url]) }
                 }
             }.padding(22).frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .sheet(item: $editor) { editor in
+            editor.body.environmentObject(state)
         }
     }
 }

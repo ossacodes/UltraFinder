@@ -10,6 +10,7 @@ struct ColumnsModeView: View {
     /// were listed synchronously inside `body` (disk I/O + child counts on
     /// the main actor on every render — very laggy in Live mode).
     @State private var loadedChildren: [String: [FileItem]] = [:]
+    @State private var refreshRevision = 0
 
     private let columnWidth: CGFloat = 236
     private let rowHeight: CGFloat = 28
@@ -18,6 +19,7 @@ struct ColumnsModeView: View {
         chain.map(\.id).joined(separator: "|")
             + "#" + String(describing: state.sortField) + (state.sortAscending ? "↑" : "↓")
             + (state.showHiddenFiles ? "#h" : "")
+            + "#" + String(refreshRevision)
     }
 
     private var columns: [[FileItem]] {
@@ -72,9 +74,20 @@ struct ColumnsModeView: View {
             .task(id: chainKey) {
                 await loadChainChildren()
             }
-            .onChange(of: state.items.map(\.id)) { _, _ in
-                chain = []
-                loadedChildren = [:]
+            .onChange(of: state.items) { _, _ in
+                // Root metadata changed (for example a child was added): reload
+                // the deeper columns too, not only the first one.
+                refreshRevision += 1
+            }
+            .onChange(of: state.flatSortedItems.map(\.id)) { _, ids in
+                // Search/filter changes can invalidate the chain without
+                // changing the item set. Truncate at the first folder that is
+                // no longer visible instead of showing stale child columns.
+                let visible = Set(ids)
+                if let firstInvalid = chain.firstIndex(where: { !visible.contains($0.id) }) {
+                    chain = Array(chain.prefix(firstInvalid))
+                    loadedChildren = [:]
+                }
             }
             .onChange(of: chain.count) { _, count in
                 if count > 0 {
@@ -167,6 +180,19 @@ struct ColumnsModeView: View {
             else if hoveredID == "\(columnIndex)-\(item.id)" { hoveredID = nil }
         }
         .contextMenu { ItemContextMenu(item: item) }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Text(item.name))
+        .accessibilityValue(Text(selected ? "Selected" : item.kindText))
+        .accessibilityAddTraits(.isButton)
+        .accessibilityAction {
+            chain = Array(chain.prefix(columnIndex)) + [item]
+            state.selectOnly(item)
+        }
+        .accessibilityAction(named: Text("Open")) {
+            state.selectOnly(item)
+            chain = []
+            state.open(item)
+        }
     }
 
     private var previewColumn: some View {

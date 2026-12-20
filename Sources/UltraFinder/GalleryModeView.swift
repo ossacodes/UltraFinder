@@ -105,6 +105,8 @@ struct GalleryModeView: View {
                         .buttonStyle(.plain)
                         .modifier(FileDragModifier(item: item))
                         .id(item.id)
+                        .accessibilityLabel(Text(item.name))
+                        .accessibilityValue(Text(selected ? "Selected" : item.kindText))
                         .help(item.name)
                         .contextMenu { ItemContextMenu(item: item) }
                     }
@@ -189,7 +191,11 @@ struct GalleryModeView: View {
                     }
                     galleryButton("Get Info", symbol: "info.circle") {
                         state.selectOnly(item)
-                        if !state.showInspector { state.toggleInspector() }
+                        if state.mode == .live {
+                            InfoWindows.shared.show(item, state: state)
+                        } else if !state.showInspector {
+                            state.toggleInspector()
+                        }
                     }
                 }
             }

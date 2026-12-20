@@ -206,6 +206,50 @@ enum FileKind: String, CaseIterable, Codable {
         case .other: return Color(hex: 0x7C8597)
         }
     }
+
+    /// Spotlight content types for kinds that have a useful public UTI.
+    var spotlightTypes: [String] {
+        switch self {
+        case .folder: return ["public.folder"]
+        case .image: return ["public.image"]
+        case .pdf: return ["com.adobe.pdf"]
+        case .text: return ["public.text"]
+        case .code: return ["public.source-code"]
+        case .audio: return ["public.audio"]
+        case .video: return ["public.movie"]
+        case .archive: return ["public.archive"]
+        case .font: return ["public.font"]
+        case .application: return ["com.apple.application-bundle"]
+        case .spreadsheet: return ["public.spreadsheet"]
+        case .presentation: return ["public.presentation"]
+        case .design, .document, .other: return []
+        }
+    }
+
+    /// Some app-level kinds have no common public UTI (for example design
+    /// source files). Match those by extension as a fallback so kind filters
+    /// survive native Smart Folder export.
+    var spotlightExtensions: [String] {
+        switch self {
+        case .design:
+            return ["fig", "sketch", "xd", "psd", "ai", "ae", "afdesign", "afphoto", "blend", "ase", "indd", "c4d", "fbx", "obj", "glb"]
+        case .document:
+            return ["doc", "docx", "pages", "rtf", "rtfd", "odt"]
+        case .code:
+            return ["swift", "js", "jsx", "ts", "tsx", "py", "rb", "rs", "go", "c", "h", "cpp", "hpp",
+                    "java", "kt", "kts", "sh", "zsh", "bash", "json", "yaml", "yml", "toml", "xml",
+                    "css", "scss", "sass", "less", "html", "htm", "php", "sql", "graphql", "vue",
+                    "svelte", "dart", "lua", "pl", "r", "m", "mm"]
+        case .spreadsheet:
+            return ["xls", "xlsx", "numbers", "csv", "ods"]
+        case .presentation:
+            return ["ppt", "pptx", "key", "odp"]
+        case .text:
+            return ["txt", "md", "markdown", "log", "tex", "nfo"]
+        default:
+            return []
+        }
+    }
 }
 
 struct FileItem: Identifiable, Hashable {
@@ -267,6 +311,9 @@ struct HistoryEntry: Codable, Equatable {
     var demoNodeID: UUID?
     var liveURL: URL?
     var displayTitle: String
+    /// Demo node IDs are regenerated per launch. Store the stable folder path
+    /// so restored demo tabs reopen the same folder in the new tree.
+    var demoPath: [String]? = nil
 }
 
 enum ActiveSheet: Identifiable {

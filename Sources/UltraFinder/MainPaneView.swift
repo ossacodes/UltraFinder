@@ -217,6 +217,7 @@ struct NavigationPill: View {
         }
         .buttonStyle(.plain)
         .disabled(!enabled)
+        .accessibilityLabel(Text(help))
         .help(help)
     }
 }
@@ -240,6 +241,7 @@ struct HeaderIconButton: View {
         }
         .buttonStyle(.plain)
         .onHover { hover = $0 }
+        .accessibilityLabel(Text(help.isEmpty ? symbol : help))
         .help(help)
     }
 }
@@ -311,6 +313,7 @@ struct MoreMenuButton: View {
         .frame(width: 28, height: 28)
         .background(Circle().fill(.white.opacity(hover ? 0.12 : 0)))
         .onHover { hover = $0 }
+        .accessibilityLabel(Text("More actions"))
         .help("More actions")
     }
 }
@@ -357,6 +360,7 @@ struct SearchFieldView: View {
             .font(Theme.font(13.5, .regular))
             .foregroundColor(.white)
             .focused($focused)
+            .onExitCommand { state.closeSearch() }
             .onSubmit {
                 state.rememberSearch()
                 if state.searchScope == .deep && state.effectiveQueryForSearch.isEmpty {

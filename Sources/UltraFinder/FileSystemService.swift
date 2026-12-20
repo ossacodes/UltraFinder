@@ -47,8 +47,26 @@ enum FileSystemService {
 
     static let resourceKeys: [URLResourceKey] = [
         .isDirectoryKey, .isPackageKey, .isApplicationKey, .isHiddenKey, .isSymbolicLinkKey,
-        .fileSizeKey, .creationDateKey, .contentModificationDateKey, .contentTypeKey, .tagNamesKey, .addedToDirectoryDateKey
+        .fileSizeKey, .creationDateKey, .contentModificationDateKey, .contentTypeKey, .addedToDirectoryDateKey
     ]
+
+    /// Read Finder tags directly. Asking URLResourceValues for `.tagNamesKey`
+    /// routes through DesktopServices/Metadata; a single home-directory entry
+    /// can stall that prefetch inside getxattr and block the whole folder load.
+    private static func tagNames(of url: URL) -> [String] {
+        let attribute = "com.apple.metadata:_kMDItemUserTags"
+        let size = getxattr(url.path, attribute, nil, 0, 0, XATTR_NOFOLLOW)
+        guard size > 0 else { return [] }
+        var data = Data(count: size)
+        let count = data.withUnsafeMutableBytes {
+            getxattr(url.path, attribute, $0.baseAddress, size, 0, XATTR_NOFOLLOW)
+        }
+        guard count == size,
+              let values = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String] else {
+            return []
+        }
+        return values.map { $0.components(separatedBy: "\n")[0] }
+    }
 
     static func list(directory: URL, includeHidden: Bool, countFolders: Bool = true) throws -> [FileItem] {
         let fm = FileManager.default
@@ -76,7 +94,7 @@ enum FileSystemService {
         let size = Int64(values?.fileSize ?? 0)
         let created = values?.creationDate ?? .distantPast
         let modified = values?.contentModificationDate ?? .distantPast
-        let tags = values?.tagNames ?? []
+        let tags = tagNames(of: url)
         let name = url.lastPathComponent
         var childCount: Int? = nil
         if kind == .folder && countFolder && !isProtectedHomeFolder(url) {
@@ -160,18 +178,31 @@ enum FileSystemService {
 
     // MARK: Paths & names
 
+    /// `fileExists(atPath:)` follows symlinks, so it reports a dangling link as
+    /// free. Our rename/copy logic must never treat that occupied name as free.
+    static func pathExists(_ url: URL) -> Bool {
+        var info = stat()
+        return lstat(url.path, &info) == 0
+    }
+
+    static func sameFile(_ first: URL, _ second: URL) -> Bool {
+        var a = stat()
+        var b = stat()
+        guard lstat(first.path, &a) == 0, lstat(second.path, &b) == 0 else { return false }
+        return a.st_dev == b.st_dev && a.st_ino == b.st_ino
+    }
+
     static func uniqueURL(for name: String, in directory: URL, isDirectory: Bool = false) -> URL {
-        let fm = FileManager.default
         var candidate = directory.appendingPathComponent(name, isDirectory: isDirectory)
-        guard fm.fileExists(atPath: candidate.path) else { return candidate }
+        guard pathExists(candidate) else { return candidate }
         let ns = name as NSString
-        let ext = ns.pathExtension
-        let base = ns.deletingPathExtension
+        let ext = isDirectory ? "" : ns.pathExtension
+        let base = ext.isEmpty ? name : ns.deletingPathExtension
         var i = 2
         while true {
             let next = ext.isEmpty ? "\(base) \(i)" : "\(base) \(i).\(ext)"
             candidate = directory.appendingPathComponent(next, isDirectory: isDirectory)
-            if !fm.fileExists(atPath: candidate.path) { return candidate }
+            if !pathExists(candidate) { return candidate }
             i += 1
         }
     }
@@ -191,18 +222,19 @@ enum FileSystemService {
         guard isValidName(newName) else { throw FileSystemError.invalidName }
         let dest = url.deletingLastPathComponent().appendingPathComponent(newName)
         if dest.standardizedFileURL == url.standardizedFileURL { return url }
-        if FileManager.default.fileExists(atPath: dest.path) { throw FileSystemError.alreadyExists }
+        if pathExists(dest), !sameFile(url, dest) { throw FileSystemError.alreadyExists }
         try FileManager.default.moveItem(at: url, to: dest)
         return dest
     }
 
     static func duplicate(_ url: URL) throws -> URL {
         let dir = url.deletingLastPathComponent()
+        let isDirectory = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
         let ns = url.lastPathComponent as NSString
-        let ext = ns.pathExtension
-        let base = ns.deletingPathExtension
+        let ext = isDirectory ? "" : ns.pathExtension
+        let base = ext.isEmpty ? url.lastPathComponent : ns.deletingPathExtension
         let candidateName = ext.isEmpty ? "\(base) copy" : "\(base) copy.\(ext)"
-        let dest = uniqueURL(for: candidateName, in: dir, isDirectory: false)
+        let dest = uniqueURL(for: candidateName, in: dir, isDirectory: isDirectory)
         try FileManager.default.copyItem(at: url, to: dest)
         return dest
     }
@@ -218,7 +250,10 @@ enum FileSystemService {
     static func trash(_ url: URL) throws -> URL {
         var resulting: NSURL?
         try FileManager.default.trashItem(at: url, resultingItemURL: &resulting)
-        return (resulting as URL?) ?? url
+        guard let result = resulting else {
+            throw FileSystemError.generic("The item was moved to Trash but the new location could not be determined.")
+        }
+        return result as URL
     }
 
     static func isSameDropFolder(_ source: URL, destination: URL) -> Bool {
@@ -259,17 +294,42 @@ enum FileSystemService {
 
     static func compress(_ urls: [URL], in directory: URL) throws -> URL {
         guard let first = urls.first else { throw FileSystemError.notFound }
+        let fm = FileManager.default
         let base = urls.count == 1 ? first.deletingPathExtension().lastPathComponent : "Archive"
         let zipURL = uniqueURL(for: "\(base).zip", in: directory)
+        var staging: URL?
+        defer { if let staging { try? fm.removeItem(at: staging) } }
+        var args = ["-c", "-k", "--sequesterRsrc"]
+        if urls.count == 1 {
+            // ditto can archive only one source at a time. Preserve a single
+            // selected folder/file as the archive's top-level item.
+            args.append("--keepParent")
+            args.append(first.path)
+        } else {
+            // Stage the selected items so ditto can archive all of them at the
+            // archive root. It rejects multiple source arguments.
+            let stage = fm.temporaryDirectory.appendingPathComponent("ultrafinder-compress-\(UUID().uuidString)", isDirectory: true)
+            try fm.createDirectory(at: stage, withIntermediateDirectories: false)
+            staging = stage
+            for url in urls {
+                let isDirectory = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+                let target = uniqueURL(for: url.lastPathComponent, in: stage, isDirectory: isDirectory)
+                try fm.copyItem(at: url, to: target)
+            }
+            args.append(stage.path)
+        }
+        args.append(zipURL.path)
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
-        var args = ["-c", "-k", "--sequesterRsrc", "--keepParent"]
-        args.append(contentsOf: urls.map { $0.path })
-        args.append(zipURL.path)
         p.arguments = args
-        try p.run()
-        p.waitUntilExit()
-        guard p.terminationStatus == 0 else { throw FileSystemError.generic("Compression failed.") }
+        do {
+            try p.run()
+            p.waitUntilExit()
+            guard p.terminationStatus == 0 else { throw FileSystemError.generic("Compression failed.") }
+        } catch {
+            try? fm.removeItem(at: zipURL)
+            throw error
+        }
         return zipURL
     }
 
@@ -298,10 +358,14 @@ enum FileSystemService {
         guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
         defer { try? handle.close() }
         var hasher = SHA256()
-        while true {
-            let data = (try? handle.read(upToCount: 1_048_576)) ?? Data()
-            if data.isEmpty { break }
-            hasher.update(data: data)
+        do {
+            while true {
+                guard let data = try handle.read(upToCount: 1_048_576), !data.isEmpty else { break }
+                hasher.update(data: data)
+            }
+        } catch {
+            // Never present a digest of a partial read as a valid checksum.
+            return nil
         }
         return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
@@ -325,7 +389,10 @@ enum FileSystemService {
             let name = v?.volumeName ?? url.lastPathComponent
             let total = Int64(v?.volumeTotalCapacity ?? 0)
             let free = v?.volumeAvailableCapacityForImportantUsage ?? Int64(v?.volumeAvailableCapacity ?? 0)
-            out.append(VolumeInfo(id: url.path, name: name, url: url, total: total, free: free, isInternal: v?.volumeIsInternal ?? true))
+            // Disk images report no internal flag (nil), and should still be
+            // listed/ejectable. Only an explicitly internal volume is hidden
+            // from the /Volumes sidebar section.
+            out.append(VolumeInfo(id: url.path, name: name, url: url, total: total, free: free, isInternal: v?.volumeIsInternal ?? false))
         }
         return out.sorted { $0.isInternal && !$1.isInternal }
     }

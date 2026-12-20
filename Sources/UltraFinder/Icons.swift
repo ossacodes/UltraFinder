@@ -580,7 +580,7 @@ struct ItemVisual: View {
         } else if item.kind == .folder {
             FolderIconView(width: folderWidth, height: folderWidth * 102 / 124)
         } else if item.kind == .image, let url = item.url {
-            ThumbnailView(url: url, side: glyphSize)
+            ThumbnailView(url: url, side: glyphSize, modifiedAt: item.modifiedAt)
         } else if item.kind == .video, let url = item.url {
             VideoThumbnailView(url: url, modifiedAt: item.modifiedAt, side: glyphSize)
         } else {
@@ -615,7 +615,7 @@ struct ItemMiniIcon: View {
         } else if item.kind == .folder {
             FolderIconView(width: size, height: size * 102 / 124).shadow(color: .black.opacity(0.25), radius: 2, y: 1.5)
         } else if item.kind == .image, let url = item.url {
-            ThumbnailView(url: url, side: size * 0.84, corner: size * 0.18)
+            ThumbnailView(url: url, side: size * 0.84, corner: size * 0.18, modifiedAt: item.modifiedAt)
                 .frame(width: size, height: size)
         } else if item.kind == .video, let url = item.url {
             VideoThumbnailView(url: url, modifiedAt: item.modifiedAt, side: size * 0.84)
@@ -758,7 +758,12 @@ struct ThumbnailView: View {
     let url: URL
     var side: CGFloat = 90
     var corner: CGFloat? = nil
+    var modifiedAt: Date? = nil
     @State private var image: NSImage?
+
+    private var cacheKey: String {
+        url.path + "#\(Int(side))#" + String(format: "%.3f", modifiedAt?.timeIntervalSince1970 ?? 0)
+    }
 
     var body: some View {
         ZStack {
@@ -774,14 +779,13 @@ struct ThumbnailView: View {
         .clipShape(RoundedRectangle(cornerRadius: corner ?? side * 0.16, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: corner ?? side * 0.16, style: .continuous).strokeBorder(Color.white.opacity(0.18), lineWidth: 1))
         .shadow(color: Color.black.opacity(0.35), radius: 7, x: 0, y: 5)
-        .task(id: url.path) {
-            let key = url.path + "#\(Int(side))"
-            if let cached = ThumbnailCache.shared.image(for: key) { image = cached; return }
+        .task(id: cacheKey) {
+            if let cached = ThumbnailCache.shared.image(for: cacheKey) { image = cached; return }
             let loaded = await Task.detached(priority: .utility) {
                 ThumbnailCache.loadThumbnail(url: url, maxPixel: max(side, 64))
             }.value
             if let loaded {
-                ThumbnailCache.shared.store(loaded, for: key)
+                ThumbnailCache.shared.store(loaded, for: cacheKey)
                 image = loaded
             }
         }

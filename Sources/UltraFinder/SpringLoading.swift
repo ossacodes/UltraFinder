@@ -16,6 +16,7 @@ extension AppState {
             self.springTarget = nil
             if self.springOrigin == nil { self.springOrigin = self.liveURL }
             self.openLiveFolder(target, recordHistory: false)
+            self.watchForCancelledSpringLoad()
         }
     }
 
@@ -26,9 +27,31 @@ extension AppState {
         springTarget = nil
     }
 
+    /// A drag has no reliable "ended" callback in the destination window when
+    /// it came from Finder or ended over another app. Once the mouse button is
+    /// released without a drop, restore the folder that was spring-loaded.
+    private func watchForCancelledSpringLoad() {
+        springWatchTask?.cancel()
+        springWatchTask = Task { [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .milliseconds(120)) } catch { return }
+                guard let self, self.springOrigin != nil else { return }
+                guard NSEvent.pressedMouseButtons == 0 else { continue }
+                // Let a real drop complete before treating the release as a
+                // cancellation.
+                do { try await Task.sleep(for: .milliseconds(260)) } catch { return }
+                guard self.springOrigin != nil, NSEvent.pressedMouseButtons == 0 else { continue }
+                self.finishSpringLoading(cancelled: true)
+                return
+            }
+        }
+    }
+
     func finishSpringLoading(cancelled: Bool) {
         springTask?.cancel()
         springTask = nil
+        springWatchTask?.cancel()
+        springWatchTask = nil
         springTarget = nil
         guard let origin = springOrigin else { return }
         springOrigin = nil

@@ -49,7 +49,7 @@ struct PropertiesEditor: View {
                         var target = url
                         try target.setResourceValues(values)
                         if Stationery.isStationery(url) != stationery { try Stationery.set(stationery, at: url) }
-                        state.loadCurrent()
+                        if !state.upsertLiveItems([url]) { state.refreshAfterDrop() }
                         dismiss()
                     } catch { self.error = error.localizedDescription }
                 }.keyboardShortcut(.defaultAction)

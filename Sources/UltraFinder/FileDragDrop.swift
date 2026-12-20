@@ -69,12 +69,16 @@ extension AppState {
             }
             defer { transfers.finish() }
             var changes = [FileMove]()
+            var created = [URL]()
             var replaced = [FileMove]()
             var failed = 0
+            var skipped = 0
+            var completedItems = 0
             for url in unique {
                 guard await transfers.checkpoint(url.lastPathComponent) else { break }
+                defer { transfers.completed += 1 }
                 if FileSystemService.isSameDropFolder(url, destination: destination) {
-                    transfers.completed += 1
+                    skipped += 1
                     continue
                 }
                 let sourcePath = url.resolvingSymlinksInPath().standardizedFileURL.path
@@ -86,10 +90,13 @@ extension AppState {
                 let decision = ConflictResolution.destination(for: url, in: destination)
                 do {
                     switch decision {
-                    case .skip: break
+                    case .skip:
+                        skipped += 1
                     case .merge(let target):
                         let merged = try ConflictResolution.merge(url, into: target, move: move)
-                        recordMoves(merged.moves, created: merged.created)
+                        if move { changes.append(contentsOf: merged.moves) }
+                        else { created.append(contentsOf: merged.created) }
+                        completedItems += 1
                     case .replace(let target):
                         guard !sourcePath.hasPrefix(target.resolvingSymlinksInPath().standardizedFileURL.path + "/") else {
                             failed += 1
@@ -97,34 +104,43 @@ extension AppState {
                         }
                         let backup = try FileSystemService.trash(target)
                         do {
-                            if move { try FileManager.default.moveItem(at: url, to: target) }
-                            else { try FileManager.default.copyItem(at: url, to: target) }
+                            try await Task.detached(priority: .userInitiated) {
+                                if move { try FileManager.default.moveItem(at: url, to: target) }
+                                else { try FileManager.default.copyItem(at: url, to: target) }
+                            }.value
                         } catch {
-                            try? FileManager.default.moveItem(at: backup, to: target)
+                            do { try FileManager.default.moveItem(at: backup, to: target) }
+                            catch { TrashJournal.record([FileMove(from: target, to: backup)]) }
                             throw error
                         }
+                        TrashJournal.record([FileMove(from: target, to: backup)])
                         replaced.append(FileMove(from: target, to: backup))
-                        changes.append(FileMove(from: url, to: target))
+                        if move { changes.append(FileMove(from: url, to: target)) }
+                        else { created.append(target) }
+                        completedItems += 1
                     case .use(let target):
                         let result = try await Task.detached(priority: .userInitiated) {
                             if move { try FileManager.default.moveItem(at: url, to: target) }
                             else { try FileManager.default.copyItem(at: url, to: target) }
                             return target
                         }.value
-                        changes.append(FileMove(from: url, to: result))
+                        if move { changes.append(FileMove(from: url, to: result)) }
+                        else { created.append(result) }
+                        completedItems += 1
                     }
                 } catch { failed += 1 }
-                transfers.completed += 1
             }
-            let results = (changes.count, failed, changes)
-            if move { recordMoves(results.2, replaced: replaced) }
-            else { recordMoves(created: results.2.map(\.to), replaced: replaced) }
-            if results.1 > 0 {
-                showToast("Dropped \(results.0) items · \(results.1) failed", symbol: "exclamationmark.triangle.fill")
-            } else if results.0 > 0 {
-                showToast("\(move ? "Moved" : "Copied") \(results.0) \(results.0 == 1 ? "item" : "items")")
+            // Record the drop once so undo/redo cannot split a merge into
+            // several unrelated steps.
+            recordMoves(move ? changes : [], created: move ? [] : created, replaced: replaced)
+            if failed > 0 {
+                showToast("Dropped \(completedItems) items · \(failed) failed", symbol: "exclamationmark.triangle.fill")
+            } else if completedItems > 0 {
+                showToast("\(move ? "Moved" : "Copied") \(completedItems) \(completedItems == 1 ? "item" : "items")")
+            } else if skipped > 0 {
+                showToast("Items are already in this folder.", symbol: "info.circle.fill")
             }
-            if results.0 > 0 { refreshAfterDrop() }
+            if completedItems > 0 { refreshAfterDrop() }
         }
         return true
     }

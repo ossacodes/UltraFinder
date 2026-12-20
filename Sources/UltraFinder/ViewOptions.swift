@@ -55,7 +55,7 @@ struct ViewOptions: Codable, Equatable {
 
 extension AppState {
     func rememberView(reset: Bool = false) {
-        guard let key = currentBrowsingURL?.path else { return }
+        guard let key = folderViewKey else { return }
         var values = UserDefaults.standard.dictionary(forKey: "uf.folderViews") as? [String:Data] ?? [:]
         var copy = layout
         copy.mode = viewMode.rawValue
@@ -69,7 +69,7 @@ extension AppState {
     }
 
     func restoreView() {
-        let key = currentBrowsingURL?.path
+        let key = folderViewKey
         guard key != layoutPath else { return }
         layoutPath = key
         let values = UserDefaults.standard.dictionary(forKey: "uf.folderViews") as? [String:Data]
@@ -83,7 +83,9 @@ extension AppState {
     }
 
     func readOpenedDates() {
-        guard mode == .live, layout.group == .opened || (isSearchActive && rules.dateField == .opened && rules.days > 0) else { return }
+        guard mode == .live,
+              layout.group == .opened || layout.columns.contains(.opened) ||
+              (isSearchActive && rules.dateField == .opened && rules.days > 0) else { return }
         let urls = items.compactMap(\.url)
         let root = liveURL
         Task { [weak self] in
@@ -209,7 +211,10 @@ struct ViewOptionsPanel: View {
                 Button("Done") { state.rememberView(); dismiss() }.keyboardShortcut(.defaultAction)
             }
         }
-        .onChange(of: state.layout) { _,_ in state.refreshDerived() }
+        .onChange(of: state.layout) { _, _ in
+            state.refreshDerived()
+            state.readOpenedDates()
+        }
         .padding(22).frame(width: 340)
     }
     private func row(_ title: String, _ value: Binding<Double>, _ limits: ClosedRange<Double>, _ step: Double) -> some View {

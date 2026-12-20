@@ -47,7 +47,11 @@ struct SearchRules: Codable, Equatable {
         }
         switch rule.field {
         case .width, .height, .duration:
-            guard let number = Double(rule.value), number >= 0 else { return nil }
+            guard let number = Double(rule.value), number >= 0 else {
+                // A non-numeric width/height/duration must never silently drop
+                // the criterion and broaden the search to arbitrary files.
+                return NSPredicate(format: "%K == %@", "kMDItemFSName", "__UltraFinder_Invalid_Numeric_Criterion__")
+            }
             return NSPredicate(format: "%K >= %@", key, NSNumber(value: number))
         default: return NSPredicate(format: "%K CONTAINS[cd] %@", key, rule.value)
         }
@@ -99,11 +103,18 @@ struct FolderSearch: Identifiable, Codable, Equatable {
         if rules.minimumMB > 0 {
             terms.append(NSPredicate(format: "kMDItemFSSize >= %@", NSNumber(value: rules.minimumMB * 1_000_000)))
         }
-        if let kind, let type = [FileKind.image:"public.image", .video:"public.movie", .audio:"public.audio",
-                                 .pdf:"com.adobe.pdf", .folder:"public.folder", .text:"public.text",
-                                 .application:"com.apple.application-bundle", .archive:"public.archive",
-                                 .code:"public.source-code", .font:"public.font"][kind] {
-            terms.append(NSPredicate(format: "kMDItemContentTypeTree == %@", type))
+        if let kind {
+            var alternatives = kind.spotlightTypes.map {
+                NSPredicate(format: "kMDItemContentTypeTree == %@", $0)
+            }
+            alternatives += kind.spotlightExtensions.map {
+                NSPredicate(format: "kMDItemFSName LIKE[c] %@", "*.\($0)")
+            }
+            if alternatives.count == 1 {
+                terms.append(alternatives[0])
+            } else if alternatives.count > 1 {
+                terms.append(NSCompoundPredicate(orPredicateWithSubpredicates: alternatives))
+            }
         }
         if terms.isEmpty { return NSPredicate(format: "kMDItemFSName LIKE '*'") }
         // Spotlight rejects an AND with only one child.

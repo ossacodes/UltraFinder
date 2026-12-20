@@ -65,6 +65,14 @@ extension ConflictResolution {
                 changes.created.append(target)
             }
         }
+        // A move-merge consumes the source folder. Trash the emptied folder so
+        // undo and Put Back can recreate it instead of leaving an empty folder
+        // behind.
+        if move, let remaining = try? manager.contentsOfDirectory(atPath: source.path), remaining.isEmpty {
+            let backup = try FileSystemService.trash(source)
+            changes.moves.append(FileMove(from: source, to: backup))
+            TrashJournal.record([FileMove(from: source, to: backup)])
+        }
         } catch {
             do {
                 if move { try FileMove.apply(changes.moves.reversed().map(\.reversed)) }

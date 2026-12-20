@@ -40,15 +40,25 @@ struct DefaultAppMenu: View {
 
 struct SystemPreview: NSViewRepresentable {
     let url: URL
-    func makeNSView(context: Context) -> QLPreviewView {
-        let view = QLPreviewView(frame: .zero, style: .normal)!
+    func makeNSView(context: Context) -> NSView {
+        guard let view = QLPreviewView(frame: .zero, style: .normal) else {
+            // QLPreviewView can fail to initialize while Quick Look services
+            // are busy or restarting. Do not crash the browser; show a fallback.
+            let label = NSTextField(labelWithString: "Preview unavailable")
+            label.alignment = .center
+            label.textColor = .secondaryLabelColor
+            return label
+        }
         view.autostarts = false
         return view
     }
-    func updateNSView(_ view: QLPreviewView, context: Context) {
-        if view.previewItem?.previewItemURL != url { view.previewItem = url as NSURL }
+    func updateNSView(_ view: NSView, context: Context) {
+        guard let preview = view as? QLPreviewView else { return }
+        if preview.previewItem?.previewItemURL != url { preview.previewItem = url as NSURL }
     }
-    static func dismantleNSView(_ view: QLPreviewView, coordinator: ()) { view.close() }
+    static func dismantleNSView(_ view: NSView, coordinator: ()) {
+        (view as? QLPreviewView)?.close()
+    }
 }
 
 enum MediaExport: String, CaseIterable {
@@ -64,15 +74,12 @@ enum MediaExport: String, CaseIterable {
     private func imagePage(_ url: URL) -> PDFPage? {
         guard let input = CIImage(contentsOf: url, options: [.applyOrientationProperty: true]),
               let pixels = CIContext().createCGImage(input, from: input.extent) else { return nil }
-        var bounds = CGRect(origin: .zero, size: input.extent.size)
-        let buffer = NSMutableData()
-        guard let consumer = CGDataConsumer(data: buffer),
-              let context = CGContext(consumer: consumer, mediaBox: &bounds, nil) else { return nil }
-        context.beginPDFPage(nil)
-        context.draw(pixels, in: bounds)
-        context.endPDFPage()
-        context.closePDF()
-        return PDFDocument(data: buffer as Data)?.page(at: 0)?.copy() as? PDFPage
+        // Build the page directly with PDFKit. Extracting a page with
+        // PDFPage.copy() from a CGPDFContext-generated document produced a
+        // valid page count but dropped the image content, yielding a blank
+        // white PDF.
+        let image = NSImage(cgImage: pixels, size: NSSize(width: pixels.width, height: pixels.height))
+        return PDFPage(image: image)
     }
 
     func run(_ urls: [URL]) throws -> URL {
@@ -136,7 +143,7 @@ extension AppState {
                 showToast(outputs.count == 1 ? "Created \(outputs[0].lastPathComponent)" : "Created \(outputs.count) files")
             } catch { showToast(error.localizedDescription, symbol: "exclamationmark.triangle") }
             recordMoves(created: outputs)
-            refreshAfterDrop()
+            if !upsertLiveItems(outputs) { refreshAfterDrop() }
         }
     }
 }

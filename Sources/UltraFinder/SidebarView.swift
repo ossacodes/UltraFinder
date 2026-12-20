@@ -259,10 +259,29 @@ struct SidebarView: View {
     @ViewBuilder private var libraryLinks: some View {
         link("Trash", "trash", selected: state.inTrash) { state.showTrash() }
             .contextMenu { Button("Empty Trash…") { state.emptyTrash() } }
-            .onDrop(of: [.fileURL], isTargeted: nil) { _ in
-                let urls = state.fileDragSource.activeURLs
-                guard !urls.isEmpty else { return false }
-                state.moveToBin(urls)
+            .onDrop(of: [.fileURL], isTargeted: nil) { providers in
+                guard state.mode == .live else { return false }
+                let localURLs = state.fileDragSource.activeURLs
+                if !localURLs.isEmpty {
+                    state.moveToBin(localURLs)
+                    return true
+                }
+                // Finder and other apps provide file URLs rather than an
+                // active in-app drag session; load those before trashing.
+                Task { @MainActor in
+                    var urls = [URL]()
+                    for provider in providers {
+                        let data: Data? = await withCheckedContinuation { continuation in
+                            _ = provider.loadDataRepresentation(for: .fileURL) { data, _ in
+                                continuation.resume(returning: data)
+                            }
+                        }
+                        if let data, let url = URL(dataRepresentation: data, relativeTo: nil), url.isFileURL {
+                            urls.append(url)
+                        }
+                    }
+                    if !urls.isEmpty { state.moveToBin(urls) }
+                }
                 return true
             }
         ForEach(volumes) { volume in
@@ -304,6 +323,7 @@ struct SidebarView: View {
                     state.openSearch(FolderSearch(name: tag, rules: SearchRules(tag: tag)))
                 }
                 .onDrop(of: [.fileURL], isTargeted: nil) { providers in
+                    guard state.mode == .live else { return false }
                     Task { @MainActor in
                         var urls = state.fileDragSource.activeURLs
                         if urls.isEmpty {
@@ -316,8 +336,10 @@ struct SidebarView: View {
                         }
                         do {
                             try FinderTags.edit(urls, adding: [tag], removing: [])
-                            state.refreshAfterDrop()
-                            if !urls.isEmpty { state.showToast("Added tag “\(tag)”") }
+                            if !urls.isEmpty {
+                                if !state.refreshLiveTags(for: urls) { state.refreshAfterDrop() }
+                                state.showToast("Added tag “\(tag)”")
+                            }
                         } catch { state.showToast(error.localizedDescription, symbol: "exclamationmark.triangle") }
                     }
                     return true
@@ -373,6 +395,7 @@ struct SidebarView: View {
                 .contentShape(Circle())
             }
             .buttonStyle(.plain)
+            .accessibilityLabel(Text("Settings"))
             .help("Settings (⌘,)")
         }
         .frame(width: pillWidth, height: Theme.sidebarFooterHeight + 4, alignment: .center)

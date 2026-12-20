@@ -9,7 +9,7 @@ struct IconPosition: Codable, Equatable {
 }
 
 extension AppState {
-    var positionKey: String { "uf.positions." + (currentBrowsingURL?.path ?? "demo") }
+    var positionKey: String { "uf.positions." + (folderViewKey ?? "none") }
     func positions() -> [String: IconPosition] {
         guard let data = UserDefaults.standard.data(forKey: positionKey) else { return [:] }
         return (try? JSONDecoder().decode([String: IconPosition].self, from: data)) ?? [:]
@@ -20,6 +20,7 @@ extension AppState {
     func cleanUpIcons() {
         savePositions([:])
         layout.freeIcons = true
+        positionsRevision += 1
         rememberView()
         objectWillChange.send()
     }
@@ -70,6 +71,13 @@ struct FreeIconLayout: View {
                             origin = nil
                         })
                     .contextMenu { ItemContextMenu(item: item) }
+                    .modifier(FileDropModifier(destination: item.isFolder ? item.url : nil))
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel(item.name)
+                    .accessibilityValue(state.selection.contains(item.id) ? "Selected" : item.kindText)
+                    .accessibilityAddTraits(.isButton)
+                    .accessibilityAction { state.selectOnly(item) }
+                    .accessibilityAction(named: Text("Open")) { state.open(item) }
                     .offset(x: p.x, y: p.y)
                 }
             }.frame(width: paneWidth, height: height + 50)
@@ -77,5 +85,6 @@ struct FreeIconLayout: View {
         .background { FolderBackdrop(options: state.layout).allowsHitTesting(false) }
         .onAppear { positions = state.positions() }
         .onChange(of: state.positionKey) { _,_ in positions = state.positions() }
+        .onChange(of: state.positionsRevision) { _,_ in positions = state.positions() }
     }
 }

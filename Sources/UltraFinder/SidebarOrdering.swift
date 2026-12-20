@@ -12,7 +12,9 @@ enum SidebarOrdering {
         guard source != target, let from = rows.firstIndex(of: source), let to = rows.firstIndex(of: target) else { return rows }
         var result = rows
         result.remove(at: from)
-        result.insert(source, at: to)
+        // Removing an earlier row shifts the target left by one; account for
+        // that so both upward and downward drags insert before the target.
+        result.insert(source, at: from < to ? to - 1 : to)
         return result
     }
 }

@@ -1,7 +1,8 @@
 import AppKit
 import SwiftUI
+import CoreGraphics
 
-struct KeyChord: Codable, Equatable {
+struct KeyChord: Codable, Hashable {
     var key: String
     var modifiers: UInt
     init(_ key: String, _ flags: NSEvent.ModifierFlags) {
@@ -38,8 +39,46 @@ enum KeyboardBindings {
         UserDefaults.standard.set(try? JSONEncoder().encode(values), forKey: storage)
         NSApp.mainMenu = MainMenuBuilder.build()
     }
+
+    /// Menu key equivalents are stored as the unshifted key plus the Shift
+    /// modifier, while key-down characters are shifted (`>` for Shift-.). Use
+    /// the unshifted character so both sides compare equal on every layout.
+    static func canonicalKey(for event: NSEvent) -> String? {
+        guard let raw = event.charactersIgnoringModifiers?.lowercased(), !raw.isEmpty else { return nil }
+        guard event.modifierFlags.contains(.shift) else { return raw }
+        if let cg = CGEvent(keyboardEventSource: nil, virtualKey: event.keyCode, keyDown: true),
+           let base = NSEvent(cgEvent: cg)?.charactersIgnoringModifiers?.lowercased(),
+           !base.isEmpty {
+            return base
+        }
+        return raw
+    }
+
+    /// Every menu shortcut currently in effect, including commands that are
+    /// not registered for customization (Quit, Settings, Hide, …).
+    static func menuChordMap(excluding title: String) -> [KeyChord: String] {
+        var result = [KeyChord: String]()
+        func walk(_ menu: NSMenu) {
+            for item in menu.items {
+                if let submenu = item.submenu {
+                    walk(submenu)
+                    continue
+                }
+                guard !item.keyEquivalent.isEmpty, item.action != nil, item.title != title else { continue }
+                let chord = KeyChord(item.keyEquivalent, item.keyEquivalentModifierMask)
+                if result[chord] == nil { result[chord] = item.title }
+            }
+        }
+        if let main = NSApp.mainMenu { walk(main) }
+        // The palette shortcut is handled by KeyHandler rather than a menu.
+        if title != "Command Palette", result[KeyChord("k", [.command])] == nil {
+            result[KeyChord("k", [.command])] = "Command Palette"
+        }
+        return result
+    }
+
     static func route(_ event: NSEvent) -> Bool? {
-        guard !overrides.isEmpty, let key = event.charactersIgnoringModifiers else { return nil }
+        guard !overrides.isEmpty, let key = canonicalKey(for: event) else { return nil }
         let chord = KeyChord(key, event.modifierFlags)
         if let title = overrides.first(where: { $0.value == chord })?.key, let item = items[title], let action = item.action {
             return NSApp.sendAction(action, to: item.target, from: item)
@@ -87,12 +126,13 @@ struct KeyboardCustomization: View {
             monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
                 guard let title = recording else { return event }
                 if event.keyCode == 53 { recording = nil; return nil }
-                guard event.modifierFlags.contains(.command), let key = event.charactersIgnoringModifiers, !key.isEmpty else {
+                guard event.modifierFlags.contains(.command), let key = KeyboardBindings.canonicalKey(for: event), !key.isEmpty else {
                     message = "Include Command in the shortcut."; return nil
                 }
                 let chord = KeyChord(key, event.modifierFlags)
+                let menuChords = KeyboardBindings.menuChordMap(excluding: title)
                 let effective = KeyboardBindings.defaults.merging(bindings) { _, new in new }
-                if let conflict = effective.first(where: { $0.key != title && $0.value == chord })?.key {
+                if let conflict = menuChords[chord] ?? effective.first(where: { $0.key != title && $0.value == chord })?.key {
                     message = "Already used by \(conflict)."; return nil
                 }
                 bindings[title] = chord

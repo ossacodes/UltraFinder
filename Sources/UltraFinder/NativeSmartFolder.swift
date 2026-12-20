@@ -1,4 +1,5 @@
 import AppKit
+import CoreServices
 import UniformTypeIdentifiers
 
 struct NativeSmartFolder: Codable, Equatable {
@@ -22,7 +23,7 @@ struct NativeSmartFolder: Codable, Equatable {
     }
 
     static func make(_ search: FolderSearch) -> Self {
-        if let native = search.native { return native }
+        let emptyQuery = "kMDItemFSName == \"*\""
         func quoted(_ value: String) -> String {
             "\"" + value.replacingOccurrences(of: "\\", with: "\\\\")
                 .replacingOccurrences(of: "\"", with: "\\\"") + "\""
@@ -42,7 +43,9 @@ struct NativeSmartFolder: Codable, Equatable {
                 .author:"kMDItemAuthors", .width:"kMDItemPixelWidth", .height:"kMDItemPixelHeight", .duration:"kMDItemDurationSeconds"]
             guard let key = keys[rule.field] else { return nil }
             if [.width, .height, .duration].contains(rule.field) {
-                guard let number = Double(rule.value), number.isFinite, number >= 0 else { return nil }
+                guard let number = Double(rule.value), number.isFinite, number >= 0 else {
+                    return "kMDItemFSName == \"__UltraFinder_Invalid_Numeric_Criterion__\""
+                }
                 return key + " >= " + String(number)
             }
             return contains(key, rule.value)
@@ -58,15 +61,32 @@ struct NativeSmartFolder: Codable, Equatable {
         }
         if search.rules.minimumMB > 0 { terms.append("kMDItemFSSize >= " + String(search.rules.minimumMB * 1_000_000)) }
         if search.recent { terms.append("kMDItemLastUsedDate == *") }
-        let types: [FileKind:String] = [.image:"public.image", .video:"public.movie", .audio:"public.audio",
-            .pdf:"com.adobe.pdf", .folder:"public.folder", .text:"public.text", .application:"com.apple.application-bundle",
-            .archive:"public.archive", .code:"public.source-code", .font:"public.font"]
-        if let kind = search.kind, let type = types[kind] { terms.append("kMDItemContentTypeTree == " + quoted(type)) }
-        return Self(query: terms.isEmpty ? "kMDItemFSName == \"*\"" : terms.map { "(" + $0 + ")" }.joined(separator: " && "),
-                    scopes: search.directory.map { [$0.path] } ?? [])
+        if let kind = search.kind {
+            var alternatives = kind.spotlightTypes.map {
+                "kMDItemContentTypeTree == " + quoted($0)
+            }
+            alternatives += kind.spotlightExtensions.map {
+                "kMDItemFSName == " + quoted("*." + $0) + "cd"
+            }
+            if alternatives.count == 1 {
+                terms.append(alternatives[0])
+            } else if alternatives.count > 1 {
+                terms.append("(" + alternatives.joined(separator: " || ") + ")")
+            }
+        }
+        let uiQuery = terms.isEmpty ? emptyQuery : terms.map { "(" + $0 + ")" }.joined(separator: " && ")
+        let uiScopes = search.directory.map { [$0.path] } ?? []
+        if let native = search.native {
+            let scopes = native.scopes.isEmpty ? uiScopes : native.scopes
+            guard uiQuery != emptyQuery else { return Self(query: native.query, scopes: scopes) }
+            // Refinements made after importing a Finder query are ANDed with
+            // the original query instead of being ignored on export/refresh.
+            return Self(query: "(\(native.query)) && (\(uiQuery))", scopes: scopes)
+        }
+        return Self(query: uiQuery, scopes: uiScopes)
     }
 
-    func write(to url: URL) throws {
+    func write(to url: URL, overwrite: Bool = false) throws {
         let paths = scopes.isEmpty ? ["/"] : scopes
         let plist: [String:Any] = [
             "CompatibleVersion": 1, "RawQuery": query,
@@ -76,7 +96,9 @@ struct NativeSmartFolder: Codable, Equatable {
             "ViewSettings": ["GroupBy": "None"]
         ]
         let data = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
-        try data.write(to: url, options: .withoutOverwriting)
+        // NSSavePanel already asked the user to confirm replacing an existing
+        // file; the write must honor that confirmation.
+        try data.write(to: url, options: overwrite ? [] : [.withoutOverwriting])
     }
 
     @MainActor static func export(_ search: FolderSearch) throws {
@@ -84,7 +106,7 @@ struct NativeSmartFolder: Codable, Equatable {
         if let type = UTType(filenameExtension: "savedSearch") { panel.allowedContentTypes = [type] }
         panel.nameFieldStringValue = search.name + ".savedSearch"
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        try make(search).write(to: url)
+        try make(search).write(to: url, overwrite: true)
     }
 
     func results(hidden: Bool) throws -> [FileItem] {
@@ -109,8 +131,14 @@ struct NativeSmartFolder: Codable, Equatable {
                     let path = String(decoding: buffer[..<end], as: UTF8.self)
                     buffer.removeSubrange(...end)
                     guard seen.insert(path).inserted, hidden || !path.contains("/.") else { continue }
-                    if let item = FileSystemService.makeItem(url: URL(fileURLWithPath: path), includeHidden: hidden, countFolder: false),
-                       hidden || !item.isHidden { found.append(item) }
+                    let url = URL(fileURLWithPath: path)
+                    if var item = FileSystemService.makeItem(url: url, includeHidden: hidden, countFolder: false),
+                       hidden || !item.isHidden {
+                        if let metadata = MDItemCreateWithURL(nil, url as CFURL) {
+                            item.lastOpenedAt = MDItemCopyAttribute(metadata, kMDItemLastUsedDate) as? Date
+                        }
+                        found.append(item)
+                    }
                     if found.count == 1000 { break }
                 }
             }
