@@ -2,6 +2,80 @@ import SwiftUI
 import UniformTypeIdentifiers
 import AppKit
 
+private struct DragPreviewIcon: View {
+    let item: FileItem
+    let thumbnail: NSImage?
+    let side: CGFloat
+
+    @ViewBuilder
+    private var icon: some View {
+        if item.customIcon, let url = item.url {
+            Image(nsImage: NSWorkspace.shared.icon(forFile: url.path))
+                .resizable().scaledToFit()
+        } else if item.kind == .application, let url = item.url {
+            Image(nsImage: NSWorkspace.shared.icon(forFile: url.path))
+                .resizable().scaledToFit()
+        } else if item.kind == .folder {
+            FolderIconView(width: side, height: side * 102 / 124)
+        } else if item.kind == .image || item.kind == .video {
+            if let thumbnail {
+                Image(nsImage: thumbnail)
+                    .resizable()
+                    .aspectRatio(contentMode: .fill)
+                    .frame(width: side, height: side)
+                    .clipShape(RoundedRectangle(cornerRadius: side * 0.16, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: side * 0.16, style: .continuous)
+                            .strokeBorder(Color.white.opacity(0.18), lineWidth: 1)
+                    )
+            } else {
+                FileGlyph(kind: item.kind, size: side)
+            }
+        } else {
+            FileGlyph(kind: item.kind, size: side)
+        }
+    }
+
+    var body: some View {
+        ZStack(alignment: .topTrailing) {
+            icon
+                .frame(width: side, height: side)
+            HStack(spacing: -3) {
+                ForEach(item.tags.prefix(3), id: \.self) { tag in
+                    Circle().fill(TagPalette.color(for: tag)).frame(width: 10, height: 10)
+                        .overlay(Circle().stroke(.black.opacity(0.38), lineWidth: 1))
+                }
+            }
+        }
+        .opacity(item.isHidden ? 0.55 : 1)
+        .shadow(color: .black.opacity(0.35), radius: 4, x: 0, y: 2)
+    }
+}
+
+private struct DragPreview: View {
+    let item: FileItem
+    let thumbnail: NSImage?
+
+    var body: some View {
+        VStack(spacing: 3) {
+            DragPreviewIcon(item: item, thumbnail: thumbnail, side: 64)
+            Text(item.name)
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundColor(.white)
+                .lineLimit(2)
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 2)
+                .background(
+                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                        .fill(Color.accentColor.opacity(0.95))
+                )
+        }
+        .padding(8)
+        .frame(width: 148)
+    }
+}
+
 /// Publish the original file URLs directly. SwiftUI's file providers can create
 /// a cache copy when another app reads the drag pasteboard during a hover.
 @MainActor
@@ -9,24 +83,62 @@ final class FileDragSource: NSObject, NSDraggingSource {
     private(set) var activeURLs: [URL] = []
     private weak var browser: AppState?
 
-    func begin(_ urls: [URL], event: NSEvent, browser: AppState) {
-        guard activeURLs.isEmpty, !urls.isEmpty, event.type == .leftMouseDragged,
+    func begin(_ previews: [FileItem], event: NSEvent, browser: AppState) {
+        guard activeURLs.isEmpty, !previews.isEmpty, event.type == .leftMouseDragged,
               let view = event.window?.contentView else { return }
+        let items = previews.filter { $0.url != nil }
+        guard !items.isEmpty else { return }
         let point = view.convert(event.locationInWindow, from: nil)
-        let items = Self.draggingItems(for: urls, at: point)
-        activeURLs = urls
+        let dragging = Self.draggingItems(for: items, at: point)
+        activeURLs = items.compactMap(\.url)
         self.browser = browser
-        let session = view.beginDraggingSession(with: items, event: event, source: self)
+        let session = view.beginDraggingSession(with: dragging, event: event, source: self)
         session.draggingFormation = .pile
     }
 
+    /// Compatibility helper for tests and callers that only have file URLs.
     static func draggingItems(for urls: [URL], at point: NSPoint) -> [NSDraggingItem] {
-        urls.map { url in
+        let items = urls.compactMap { FileSystemService.makeItem(url: $0, includeHidden: true, countFolder: false) }
+        if items.count == urls.count {
+            return draggingItems(for: items, at: point)
+        }
+        return urls.map { url in
             let item = NSDraggingItem(pasteboardWriter: url as NSURL)
             let icon = NSWorkspace.shared.icon(forFile: url.path)
             item.setDraggingFrame(NSRect(x: point.x - 24, y: point.y - 24, width: 48, height: 48), contents: icon)
             return item
         }
+    }
+
+    static func draggingItems(for items: [FileItem], at point: NSPoint) -> [NSDraggingItem] {
+        items.compactMap { item in
+            guard let url = item.url else { return nil }
+            let dragging = NSDraggingItem(pasteboardWriter: url as NSURL)
+            let preview = previewImage(for: item)
+                ?? NSWorkspace.shared.icon(forFile: url.path)
+            let size = preview.size
+            let width = max(size.width, 64)
+            let height = max(size.height, 64)
+            dragging.setDraggingFrame(NSRect(x: point.x - width / 2, y: point.y - height / 2,
+                                             width: width, height: height), contents: preview)
+            return dragging
+        }
+    }
+
+    static func previewImage(for item: FileItem) -> NSImage? {
+        let thumbnail: NSImage?
+        if item.kind == .image, let url = item.url {
+            thumbnail = ThumbnailCache.loadThumbnail(url: url, maxPixel: 128)
+        } else if item.kind == .video, let url = item.url {
+            let key = "video:\(url.path)#\(item.modifiedAt.timeIntervalSince1970)"
+            thumbnail = ThumbnailCache.shared.image(for: key)
+        } else {
+            thumbnail = nil
+        }
+        let renderer = ImageRenderer(content: DragPreview(item: item, thumbnail: thumbnail))
+        renderer.scale = 2
+        renderer.isOpaque = false
+        return renderer.nsImage
     }
 
     func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
@@ -155,8 +267,8 @@ struct FileDragModifier: ViewModifier {
             content
                 .simultaneousGesture(DragGesture(minimumDistance: 4).onChanged { _ in
                     guard let event = NSApp.currentEvent else { return }
-                    let urls = state.selection.contains(item.id) ? state.selectedItems.compactMap(\.url) : [url]
-                    state.fileDragSource.begin(urls, event: event, browser: state)
+                    let draggingItems = state.selection.contains(item.id) ? state.selectedItems : [item]
+                    state.fileDragSource.begin(draggingItems.filter { $0.url != nil }, event: event, browser: state)
                 })
                 .modifier(FileDropModifier(destination: item.isFolder ? url : nil))
         } else {

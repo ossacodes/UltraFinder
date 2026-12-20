@@ -976,6 +976,18 @@ extension SelfTest {
         check("Custom icon installed",NSWorkspace.shared.setIcon(icon,forFile:testFolder.path,options:[]))
         check("Custom icon detected in listing",FileSystemService.makeItem(url:testFolder,includeHidden:false)?.customIcon == true)
         check("Restore default icon",NSWorkspace.shared.setIcon(nil,forFile:testFolder.path,options:[]) && FileSystemService.makeItem(url:testFolder,includeHidden:false)?.customIcon == false)
+        if let imageItem = FileSystemService.makeItem(url: source, includeHidden: true, countFolder: false),
+           let dragPreview = FileDragSource.previewImage(for: imageItem) {
+            check("Drag preview renders icon and filename", dragPreview.size.height > 80)
+            if ProcessInfo.processInfo.environment["UF_DUMP_DRAG_PREVIEW"] == "1",
+               let tiff = dragPreview.tiffRepresentation,
+               let rep = NSBitmapImageRep(data: tiff),
+               let png = rep.representation(using: .png, properties: [:]) {
+                try? png.write(to: URL(fileURLWithPath: "/tmp/uf-drag-preview.png"))
+            }
+        } else {
+            check("Drag preview renders icon and filename", false)
+        }
         check("Quick Look and automation executables available",NSClassFromString("QLPreviewView") != nil && ["/usr/bin/shortcuts","/usr/bin/automator"].allSatisfy { FileManager.default.isExecutableFile(atPath:$0) })
     }
 }

@@ -698,6 +698,12 @@ private struct VideoThumbnailView: View {
         "video:\(url.path)#\(modifiedAt.timeIntervalSince1970)#\(Int(side))"
     }
 
+    /// Size-independent key so a drag preview can reuse the thumbnail that is
+    /// already on screen without waiting for Quick Look again.
+    private var sharedKey: String {
+        "video:\(url.path)#\(modifiedAt.timeIntervalSince1970)"
+    }
+
     var body: some View {
         Group {
             if let image {
@@ -717,6 +723,10 @@ private struct VideoThumbnailView: View {
                 image = cached
                 return
             }
+            if let cached = ThumbnailCache.shared.image(for: sharedKey) {
+                image = cached
+                return
+            }
             let request = QLThumbnailGenerator.Request(
                 fileAt: url, size: CGSize(width: max(side, 64), height: max(side, 64)),
                 scale: 2, representationTypes: .thumbnail
@@ -725,6 +735,7 @@ private struct VideoThumbnailView: View {
                 let thumbnail = try await QLThumbnailGenerator.shared.generateBestRepresentation(for: request)
                 guard !Task.isCancelled else { return }
                 ThumbnailCache.shared.store(thumbnail.nsImage, for: cacheKey)
+                ThumbnailCache.shared.store(thumbnail.nsImage, for: sharedKey)
                 image = thumbnail.nsImage
             } catch {
                 // Keep the video icon for unsupported or unavailable files.
