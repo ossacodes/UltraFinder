@@ -6,6 +6,14 @@ import AppKit
 struct GridModeView: View {
     @EnvironmentObject private var state: AppState
     let paneWidth: CGFloat
+    @State private var openStacks = Set<String>()
+    private var desktopStacks: Bool {
+        state.layout.desktopStacks == true &&
+        state.currentBrowsingURL?.standardizedFileURL == FileManager.default.urls(for: .desktopDirectory, in: .userDomainMask).first?.standardizedFileURL
+    }
+    private var sections: [GridSection] {
+        desktopStacks ? GroupMode.kind.sections(state.flatSortedItems) : state.groupedSections
+    }
 
     private var cellWidth: CGFloat { state.layout.iconSize + 48 }
     private var cellHeight: CGFloat { state.layout.iconSize + 36 + max(0, state.layout.textSize - 13) * 2 }
@@ -20,9 +28,14 @@ struct GridModeView: View {
         ScrollViewReader { proxy in
             ScrollView(.vertical, showsIndicators: true) {
                 LazyVStack(alignment: .leading, spacing: 0) {
-                    ForEach(state.groupedSections) { section in
+                    ForEach(sections) { section in
                         Section {
-                            ForEach(section.rows(columns: columns).filter { _ in !state.collapsedGroups.contains(section.title) }, id: \.first?.id) { row in
+                            if desktopStacks && !openStacks.contains(section.title) {
+                                stackTile(section)
+                            }
+                            ForEach(section.rows(columns: columns).filter { _ in
+                                desktopStacks ? openStacks.contains(section.title) : !state.collapsedGroups.contains(section.title)
+                            }, id: \.first?.id) { row in
                                 gridRow(row)
                                     .frame(height: row.endIndex == section.items.endIndex
                                            ? cellHeight + 18
@@ -38,10 +51,10 @@ struct GridModeView: View {
                 .padding(.bottom, 70)
                 .frame(minHeight: geometry.size.height, alignment: .topLeading)
                 .background(VisibleScroller().frame(width: 0, height: 0).allowsHitTesting(false))
-                .background {
-                    Color.clear.contentShape(Rectangle())
-                        .onTapGesture { state.clearSelection() }
-                }
+                .marqueeSelection(state)
+            }
+            .background {
+                FolderBackdrop(options: state.layout).allowsHitTesting(false)
             }
             .onChange(of: state.scrollTarget) { _, target in
                 guard let target else { return }
@@ -65,15 +78,40 @@ struct GridModeView: View {
         }
     }
 
+    private func stackTile(_ section: GridSection) -> some View {
+        Button {
+            openStacks.insert(section.title)
+        } label: {
+            VStack(spacing: 5) {
+                ZStack {
+                    ForEach(Array(section.items.prefix(3).enumerated()), id: \.element.id) { index, item in
+                        ItemVisual(item: item, folderWidth: state.layout.iconSize * 0.8, glyphSize: state.layout.iconSize * 0.65)
+                            .rotationEffect(.degrees(Double(index - 1) * 9))
+                            .offset(x: CGFloat(index - 1) * 5, y: CGFloat(2 - index) * -4)
+                    }
+                }.frame(width: state.layout.iconSize + 18, height: state.layout.iconSize)
+                Text("\(section.title) · \(section.items.count)")
+                    .font(.system(size: state.layout.textSize, weight: .medium))
+                    .lineLimit(2)
+            }.frame(width: cellWidth, height: cellHeight, alignment: .top)
+        }.buttonStyle(.plain).padding(.leading, startX)
+         .accessibilityLabel("Open \(section.title) stack")
+    }
+
     private func sectionHeader(_ section: GridSection) -> some View {
         ZStack(alignment: .topLeading) {
-            Button { state.toggleStack(section.title) } label: {
+            Button {
+                if desktopStacks {
+                    if openStacks.contains(section.title) { openStacks.remove(section.title) }
+                    else { openStacks.insert(section.title) }
+                } else { state.toggleStack(section.title) }
+            } label: {
                 HStack(spacing: 7) {
                     Text(section.title)
-                    if state.collapsedGroups.contains(section.title) {
+                    if desktopStacks ? !openStacks.contains(section.title) : state.collapsedGroups.contains(section.title) {
                         Text("\(section.items.count)").font(.caption).foregroundStyle(.secondary)
                     }
-                    Image(systemName: state.collapsedGroups.contains(section.title) ? "chevron.right" : "chevron.down")
+                    Image(systemName: (desktopStacks ? !openStacks.contains(section.title) : state.collapsedGroups.contains(section.title)) ? "chevron.right" : "chevron.down")
                         .font(.system(size: 10, weight: .semibold)).foregroundStyle(.secondary)
                 }
             }.buttonStyle(.plain)
@@ -96,9 +134,10 @@ struct GridModeView: View {
             ForEach(row) { item in
                 GridCellView(item: item, layout: state.layout, selected: state.selection.contains(item.id),
                              showCounts: state.showCounts, countText: item.countText,
-                             sizeLabel: item.isFolder ? "" : item.sizeText)
+                             sizeLabel: item.isFolder ? "" : item.sizeText, showExtensions: state.showExtensions)
                     .equatable()
                     .frame(width: cellWidth, height: cellHeight, alignment: .top)
+                    .selectionFrame(item.id)
                     .id(item.id)
             }
         }
@@ -127,6 +166,7 @@ struct GridCellView: View, Equatable {
     let showCounts: Bool
     let countText: String?
     let sizeLabel: String
+    let showExtensions: Bool
 
     @EnvironmentObject private var state: AppState
     @State private var hovered = false
@@ -137,6 +177,7 @@ struct GridCellView: View, Equatable {
             && lhs.showCounts == rhs.showCounts
             && lhs.countText == rhs.countText
             && lhs.sizeLabel == rhs.sizeLabel
+            && lhs.showExtensions == rhs.showExtensions
     }
 
     var body: some View {
@@ -162,7 +203,7 @@ struct GridCellView: View, Equatable {
                 .frame(width: layout.iconSize + 24, height: iconHeight, alignment: .bottom)
 
             // Name
-            Text(item.name)
+            InlineFilename(item: item)
                 .font(Theme.font(layout.textSize, .regular))
                 .kerning(0.15)
                 .foregroundColor(selected ? Color.white : Theme.itemLabel)
@@ -214,6 +255,12 @@ struct GridCellView: View, Equatable {
             ItemContextMenu(item: item)
         }
         .help("\(item.name) — \(item.kindText)")
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(item.name)
+        .accessibilityValue(selected ? "Selected" : item.kindText)
+        .accessibilityAddTraits(.isButton)
+        .accessibilityAction { state.selectOnly(item) }
+        .accessibilityAction(named: Text("Open")) { state.open(item) }
     }
 }
 
@@ -241,6 +288,34 @@ struct ItemContextMenu: View {
         if state.mode == .live, let url = item.url {
             let targets = state.selection.contains(item.id) ? state.selectedItems : [item]
             let urls = targets.compactMap(\.url)
+            if ["dmg", "iso", "sparseimage", "sparsebundle"].contains(url.pathExtension.lowercased()) {
+                Button("Mount Disk Image") { if !SystemTools.mountImage(url) { state.showToast("Couldn’t mount image") } }
+            }
+            if item.isPackage || item.kind == .application {
+                Button("Show Package Contents") { state.openLiveFolder(url) }
+            }
+            if let values = try? url.resourceValues(forKeys: [.isAliasFileKey]), values.isAliasFile == true {
+                Button("Show Original") {
+                    do {
+                        let original = try URL(resolvingAliasFileAt: url, options: [.withoutUI, .withoutMounting])
+                        NSWorkspace.shared.activateFileViewerSelecting([original])
+                    } catch { state.showToast(error.localizedDescription, symbol: "exclamationmark.triangle") }
+                }
+            }
+            Button {
+                do {
+                    var values = try url.resourceValues(forKeys: [.isUserImmutableKey])
+                    let locked = values.isUserImmutable == true
+                    values.isUserImmutable = !locked
+                    var target = url
+                    try target.setResourceValues(values)
+                    state.loadCurrent()
+                    state.showToast(locked ? "Unlocked" : "Locked", symbol: locked ? "lock.open" : "lock")
+                } catch { state.showToast(error.localizedDescription, symbol: "exclamationmark.triangle") }
+            } label: {
+                Label(((try? url.resourceValues(forKeys: [.isUserImmutableKey]).isUserImmutable) == true) ? "Unlock" : "Lock", systemImage: "lock")
+            }
+            Button("Delete Immediately…", role: .destructive) { state.deleteImmediately(targets.compactMap(\.url)) }
             if state.inTrash { Button("Put Back") { state.putBack(url) } }
             if item.isFolder {
                 Button("Open in New Tab") { state.newTab(); state.openLiveFolder(url) }
@@ -274,6 +349,7 @@ struct ItemContextMenu: View {
             ShareLink(items: urls) {
                 Label("Share", systemImage: "square.and.arrow.up")
             }
+            Button { state.itemEditor = .burn(urls) } label: { Label("Burn to Disc…", systemImage: "opticaldiscdrive") }
             if !item.isFolder {
                 Menu("Open With") {
                     let apps = NSWorkspace.shared.urlsForApplications(toOpen: url)
@@ -303,7 +379,11 @@ struct ItemContextMenu: View {
         if state.mode == .live && state.selection.contains(item.id) && state.selection.count > 1 {
             Button("Rename \(state.selection.count) Items…") { state.batchRename = state.selectedItems.compactMap(\.url) }
         } else {
-            Button("Rename…") { prepare(); state.activeSheet = .rename(item) }
+            Button("Rename…") {
+                prepare()
+                if state.mode == .live { state.inlineRenameID = item.id }
+                else { state.activeSheet = .rename(item) }
+            }
         }
         Button("Duplicate") {
             prepare()
@@ -332,7 +412,8 @@ struct ItemContextMenu: View {
         Divider()
         Button("Get Info") {
             prepare()
-            if !state.showInspector { state.toggleInspector() }
+            if state.mode == .live { InfoWindows.shared.show(item, state: state) }
+            else if !state.showInspector { state.toggleInspector() }
         }
         Button("Reveal in Finder") {
             state.revealInFinder(item)

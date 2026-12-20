@@ -52,7 +52,7 @@ struct GalleryModeView: View {
                     }
                     if item.url != nil { QuickActionsMenu(items: [item]).fixedSize() }
                     VStack(spacing: 5) {
-                        Text(item.name)
+                        Text(item.displayName(showExtension: state.showExtensions))
                             .font(Theme.font(17, .semibold))
                             .foregroundColor(.white.opacity(0.95))
                             .multilineTextAlignment(.center)
@@ -134,7 +134,7 @@ struct GalleryModeView: View {
                     .textCase(.uppercase)
                     .kerning(0.6)
 
-                Text(item.name)
+                Text(item.displayName(showExtension: state.showExtensions))
                     .font(Theme.font(15, .semibold))
                     .foregroundColor(.white.opacity(0.94))
                     .lineLimit(3)

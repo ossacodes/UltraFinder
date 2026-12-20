@@ -9,6 +9,12 @@ extension AppState {
 }
 
 struct MainPaneView: View {
+    @AppStorage("uf.toolbarSearch") private var toolbarSearch = true
+    @AppStorage("uf.toolbarViews") private var toolbarViews = false
+    @AppStorage("uf.toolbarInfo") private var toolbarInfo = false
+    @AppStorage("uf.toolbarActions") private var toolbarActions = true
+    @State private var customizeToolbar = false
+    @State private var toolbarWidth: CGFloat = 60
     @EnvironmentObject private var state: AppState
     let paneWidth: CGFloat
     var paneHeight: CGFloat = 640
@@ -25,7 +31,7 @@ struct MainPaneView: View {
             // Content region (below the fixed header, above the status bar —
             // the status bar takes layout space instead of overlaying rows)
             content
-                .frame(width: contentWidth, height: max(80, paneHeight - Theme.headerHeight - (state.showStatusBar ? Theme.statusBarHeight : 0)), alignment: .topLeading)
+                .frame(width: contentWidth, height: max(80, paneHeight - Theme.headerHeight - (state.bottomBarVisible ? Theme.statusBarHeight : 0)), alignment: .topLeading)
                 .modifier(FileDropModifier(destination: state.currentBrowsingURL))
                 .padding(.top, Theme.headerHeight)
                 .clipped()
@@ -33,7 +39,7 @@ struct MainPaneView: View {
             // Inspector panel
             if inspectorVisible {
                 InspectorView()
-                    .frame(width: inspectorWidth, height: max(200, paneHeight - Theme.headerHeight - (state.showStatusBar ? Theme.statusBarHeight : 0)))
+                    .frame(width: inspectorWidth, height: max(200, paneHeight - Theme.headerHeight - (state.bottomBarVisible ? Theme.statusBarHeight : 0)))
                     .offset(x: paneWidth - inspectorWidth, y: Theme.headerHeight)
                     .transition(.move(edge: .trailing).combined(with: .opacity))
                     .zIndex(5)
@@ -45,7 +51,7 @@ struct MainPaneView: View {
                 .zIndex(10)
 
             // Status bar
-            if state.showStatusBar {
+            if state.bottomBarVisible {
                 BottomStatusBar(paneWidth: contentWidth)
                     .offset(y: paneHeight - Theme.statusBarHeight)
                     .zIndex(8)
@@ -62,6 +68,7 @@ struct MainPaneView: View {
         }
         .frame(width: paneWidth, height: paneHeight, alignment: .topLeading)
         .clipped()
+        .sheet(isPresented: $customizeToolbar) { ToolbarOptions() }
         .sheet(isPresented: $state.showViewOptions) { ViewOptionsPanel().environmentObject(state) }
         .animation(.spring(response: 0.34, dampingFraction: 0.86), value: state.showInspector)
     }
@@ -71,7 +78,7 @@ struct MainPaneView: View {
     @ViewBuilder
     private var content: some View {
         let available = contentWidth
-        let bodyHeight = max(80, paneHeight - Theme.headerHeight - (state.showStatusBar ? Theme.statusBarHeight : 0))
+        let bodyHeight = max(80, paneHeight - Theme.headerHeight - (state.bottomBarVisible ? Theme.statusBarHeight : 0))
         if state.currentLocation.isVirtual {
             VirtualLocationView(location: state.currentLocation, width: available, height: bodyHeight)
         } else if state.isLoading {
@@ -90,7 +97,8 @@ struct MainPaneView: View {
         } else {
             switch state.viewMode {
             case .grid:
-                GridModeView(paneWidth: available)
+                if state.layout.freeIcons == true { FreeIconLayout(paneWidth: available) }
+                else { GridModeView(paneWidth: available) }
             case .list:
                 ListModeView(paneWidth: available)
             case .columns:
@@ -128,13 +136,30 @@ struct MainPaneView: View {
             }
 
             HStack(spacing: 4) {
-                HeaderIconButton(symbol: "magnifyingglass", help: "Search (⌘F)") {
-                    state.beginSearch()
+                if toolbarViews {
+                    Menu {
+                        ForEach(ViewMode.allCases) { mode in
+                            Button(mode.title) { state.setViewMode(mode) }
+                        }
+                    } label: { Image(systemName: state.viewMode.symbol) }.menuStyle(.borderlessButton).fixedSize()
                 }
-                MoreMenuButton()
+                if toolbarInfo {
+                    HeaderIconButton(symbol: "info.circle", help: "Inspector") { state.toggleInspector() }
+                }
+                if toolbarSearch {
+                    HeaderIconButton(symbol: "magnifyingglass", help: "Search (⌘F)") { state.beginSearch() }
+                }
+                if toolbarActions { MoreMenuButton() }
             }
-            .frame(width: 60, height: 28, alignment: .trailing)
-            .offset(x: paneWidth - 76, y: Theme.headerIconY)
+            .frame(height: 28)
+            .background {
+                GeometryReader { geometry in
+                    Color.clear.onAppear { toolbarWidth = geometry.size.width }
+                        .onChange(of: geometry.size.width) { _, value in toolbarWidth = value }
+                }
+            }
+            .contextMenu { Button("Customize Toolbar…") { customizeToolbar = true } }
+            .offset(x: max(inset, paneWidth - toolbarWidth - 16), y: Theme.headerIconY)
         }
         .frame(width: paneWidth, height: Theme.headerHeight, alignment: .topLeading)
     }
@@ -150,10 +175,12 @@ struct NavigationPill: View {
             navigationButton("chevron.left", help: "Back (⌘[)", enabled: state.canGoBack) {
                 state.goBack()
             }
+            .contextMenu { historyMenu(back: true) }
             Rectangle().fill(.white.opacity(0.10)).frame(width: 1, height: 16)
             navigationButton("chevron.right", help: "Forward (⌘])", enabled: state.canGoForward) {
                 state.goForward()
             }
+            .contextMenu { historyMenu(back: false) }
         }
         .frame(width: Theme.navPillRect.width, height: Theme.navPillRect.height)
         .background {
@@ -167,6 +194,15 @@ struct NavigationPill: View {
                         lineWidth: 1
                     )
                 }
+        }
+    }
+
+    @ViewBuilder private func historyMenu(back: Bool) -> some View {
+        let indexes = back ? Array(state.history.indices.filter { $0 < state.historyIndex }.reversed()) :
+            Array(state.history.indices.filter { $0 > state.historyIndex })
+        if indexes.isEmpty { Text("No History") }
+        ForEach(indexes, id: \.self) { index in
+            Button(state.history[index].displayTitle) { state.goToHistoryIndex(index) }
         }
     }
 
@@ -239,6 +275,9 @@ struct MoreMenuButton: View {
                 } label: {
                     Label(state.showStatusBar ? "Hide Status Bar" : "Show Status Bar", systemImage: "rectangle.bottomthird.inset.filled")
                 }
+                Button { state.showPathBar.toggle() } label: {
+                    Label(state.showPathBar ? "Hide Path Bar" : "Show Path Bar", systemImage: "point.topleft.down.curvedto.point.bottomright.up")
+                }
             }
             Section("Sort By") {
                 ForEach(SortField.allCases) { field in
@@ -292,9 +331,24 @@ struct SearchFieldView: View {
 
     var body: some View {
         HStack(spacing: 7) {
-            Image(systemName: state.isDeepSearching ? "arrow.triangle.2.circlepath" : "magnifyingglass")
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundColor(Color.white.opacity(0.55))
+            Menu {
+                if state.recentQueries.isEmpty { Text("No Recent Searches") }
+                ForEach(state.recentQueries, id: \.self) { query in
+                    Button(query) { state.setSearchText(query) }
+                }
+                if !state.recentQueries.isEmpty {
+                    Divider()
+                    Button("Clear Recent Searches") {
+                        UserDefaults.standard.removeObject(forKey: "uf.recentQueries")
+                        state.objectWillChange.send()
+                    }
+                }
+            } label: {
+                Image(systemName: state.isDeepSearching ? "arrow.triangle.2.circlepath" : "magnifyingglass")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(Color.white.opacity(0.55))
+            }.menuStyle(.borderlessButton).fixedSize()
+             .help("Recent searches")
             TextField(state.searchLabel.isEmpty ? (state.searchScope == .mac ? "Search This Mac" : "Search \(state.displayTitle)") : state.searchLabel, text: Binding(
                 get: { state.searchText },
                 set: { state.setSearchText($0) }
@@ -304,6 +358,7 @@ struct SearchFieldView: View {
             .foregroundColor(.white)
             .focused($focused)
             .onSubmit {
+                state.rememberSearch()
                 if state.searchScope == .deep && state.effectiveQueryForSearch.isEmpty {
                     state.setSearchScope(.deep)
                 }
@@ -364,6 +419,7 @@ struct BottomStatusBar: View {
 
     var body: some View {
         HStack(spacing: 8) {
+            if state.showPathBar {
             HStack(spacing: 4) {
                 ForEach(Array(state.breadcrumbs.enumerated()), id: \.element.id) { index, crumb in
                     if index > 0 {
@@ -389,14 +445,17 @@ struct BottomStatusBar: View {
                     .help(crumb.title)
                 }
             }
+            }
             Spacer(minLength: 10)
-            if state.isDeepSearching {
+            if state.showStatusBar && state.isDeepSearching {
                 ProgressView().controlSize(.mini).scaleEffect(0.7)
             }
+            if state.showStatusBar {
             Text(state.statusSummary)
                 .font(Theme.font(11, .regular))
                 .foregroundColor(Color.white.opacity(0.46))
                 .lineLimit(1)
+            }
         }
         .padding(.horizontal, 18)
         .frame(width: paneWidth, height: Theme.statusBarHeight)

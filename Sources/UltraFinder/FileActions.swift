@@ -119,20 +119,22 @@ struct RenameGroup: View {
 struct UndoRecord {
     var moves: [FileMove]
     var created: [URL]
+    var replaced: [FileMove]
     var identities: [URL: AnyHashable]
     static func identity(_ url: URL) -> AnyHashable? {
         guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
               let device = attrs[.systemNumber] as? NSNumber, let serial = attrs[.systemFileNumber] as? NSNumber else { return nil }
         return "\(device):\(serial)"
     }
-    init(moves: [FileMove], created: [URL]) {
+    init(moves: [FileMove], created: [URL], replaced: [FileMove] = []) {
         self.moves = moves
         self.created = created
+        self.replaced = replaced
         identities = [:]
-        for url in moves.map(\.to) + created { identities[url] = Self.identity(url) }
+        for url in moves.map(\.to) + created + replaced.map(\.to) { identities[url] = Self.identity(url) }
     }
     @discardableResult func restore() throws -> RedoRecord {
-        for url in moves.map(\.to) + created {
+        for url in moves.map(\.to) + created + replaced.map(\.to) {
             guard let original = identities[url], Self.identity(url) == original else {
                 throw FileSystemError.generic("“\(url.lastPathComponent)” was moved or replaced.")
             }
@@ -144,6 +146,7 @@ struct UndoRecord {
                 let trash = try FileSystemService.trash(url)
                 trashed.append(FileMove(from:trash,to:url))
             }
+            try FileMove.apply(replaced.reversed().map(\.reversed))
         } catch {
             do { try FileMove.apply(trashed + moves) }
             catch { throw FileSystemError.generic("Undo was interrupted. Check the original folder and Trash.") }
@@ -158,6 +161,11 @@ struct RedoRecord {
     var trashed: [FileMove]
 
     func repeatAction() throws -> UndoRecord {
+        for backup in original.replaced {
+            guard let identifier = original.identities[backup.to], UndoRecord.identity(backup.from) == identifier else {
+                throw FileSystemError.generic("The replaced item was moved or changed.")
+            }
+        }
         for move in original.moves {
             guard let identifier = original.identities[move.to], UndoRecord.identity(move.from) == identifier else {
                 throw FileSystemError.generic("“\(move.from.lastPathComponent)” was moved or replaced.")
@@ -168,16 +176,21 @@ struct RedoRecord {
                 throw FileSystemError.generic("This item is no longer in Trash.")
             }
         }
-        try FileMove.apply(trashed + original.moves)
-        return UndoRecord(moves:original.moves,created:original.created)
+        try FileMove.apply(original.replaced)
+        do { try FileMove.apply(trashed + original.moves) }
+        catch {
+            try? FileMove.apply(original.replaced.reversed().map(\.reversed))
+            throw error
+        }
+        return UndoRecord(moves:original.moves,created:original.created,replaced:original.replaced)
     }
 }
 
 extension AppState {
-    func recordMoves(_ moves: [FileMove] = [], created: [URL] = []) {
+    func recordMoves(_ moves: [FileMove] = [], created: [URL] = [], replaced: [FileMove] = []) {
         guard !moves.isEmpty || !created.isEmpty else { return }
         redoHistory.removeAll()
-        fileHistory.append(UndoRecord(moves: moves, created: created))
+        fileHistory.append(UndoRecord(moves: moves, created: created, replaced: replaced))
         if fileHistory.count > 40 { fileHistory.removeFirst() }
     }
 
@@ -220,12 +233,26 @@ extension AppState {
             changes.append(FileMove(from: url, to: target))
         }
         guard !changes.isEmpty else { showToast("Couldn’t move items to Trash", symbol: "exclamationmark.triangle"); return }
+        TrashJournal.record(changes)
         recordMoves(changes)
         loadCurrent()
         showToast("Moved \(changes.count) of \(urls.count) to Trash", symbol: "trash", undo: { [weak self] in self?.undoFileAction() })
     }
 
     func putBack(_ url: URL) {
+        if TrashJournal.entries.contains(where: { $0.trashed.standardizedFileURL == url.standardizedFileURL && $0.stillExists }) {
+            do {
+                try TrashJournal.restore(url)
+                for index in fileHistory.indices.reversed() {
+                    fileHistory[index].moves.removeAll { $0.to.standardizedFileURL == url.standardizedFileURL }
+                    fileHistory[index].identities[url] = nil
+                    if fileHistory[index].moves.isEmpty && fileHistory[index].created.isEmpty { fileHistory.remove(at: index) }
+                }
+                loadCurrent()
+                return
+            }
+            catch { showToast(error.localizedDescription, symbol: "exclamationmark.triangle"); return }
+        }
         guard let record = fileHistory.last(where: { $0.moves.contains(where: { $0.to.standardizedFileURL.path == url.standardizedFileURL.path }) }),
               let move = record.moves.first(where: { $0.to.standardizedFileURL.path == url.standardizedFileURL.path }),
               let id = record.identities[move.to], UndoRecord.identity(url) == id else {

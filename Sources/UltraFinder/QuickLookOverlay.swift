@@ -128,13 +128,20 @@ struct PDFPreviewView: NSViewRepresentable {
 struct QuickLookOverlay: View {
     @EnvironmentObject private var state: AppState
     let payload: QuickLookPayload
+    @State private var indexSheet = false
+    @State private var slideshow = false
+    @State private var fullscreen = false
+    private var previews: [FileItem] {
+        let selected = state.selectedItems
+        return selected.count > 1 ? selected : state.orderedItems
+    }
 
     private var item: FileItem { payload.item }
 
     var body: some View {
         GeometryReader { geo in
-            let cardW = min(760, max(420, geo.size.width - 56))
-            let cardH = min(664, max(360, geo.size.height - 56))
+            let cardW = fullscreen ? geo.size.width - 16 : min(760, max(420, geo.size.width - 56))
+            let cardH = fullscreen ? geo.size.height - 16 : min(664, max(360, geo.size.height - 56))
             ZStack {
                 Color.black.opacity(0.48)
                     .onTapGesture { state.quickLook = nil }
@@ -142,7 +149,25 @@ struct QuickLookOverlay: View {
                 VStack(spacing: 0) {
                     header
                     Rectangle().fill(Color.white.opacity(0.08)).frame(height: 1)
-                    previewBody
+                    Group {
+                        if indexSheet {
+                            ScrollView {
+                                LazyVGrid(columns: [GridItem(.adaptive(minimum: 110))], spacing: 18) {
+                                    ForEach(previews) { file in
+                                        Button {
+                                            state.quickLook = QuickLookPayload(item: file)
+                                            indexSheet = false
+                                        } label: {
+                                            VStack(spacing: 8) {
+                                                ItemVisual(item: file, folderWidth: 65, glyphSize: 52)
+                                                Text(file.name).lineLimit(2).font(.caption)
+                                            }.frame(height: 95)
+                                        }.buttonStyle(.plain)
+                                    }
+                                }.padding()
+                            }
+                        } else { previewBody }
+                    }
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .padding(22)
                     Rectangle().fill(Color.white.opacity(0.08)).frame(height: 1)
@@ -169,6 +194,15 @@ struct QuickLookOverlay: View {
             .frame(width: geo.size.width, height: geo.size.height)
         }
         .onExitCommand { state.quickLook = nil }
+        .task(id: slideshow) {
+            guard slideshow else { return }
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(4)) } catch { return }
+                let order = state.orderedItems
+                guard let current = state.quickLook?.item.id, let index = order.firstIndex(where: { $0.id == current }), !order.isEmpty else { return }
+                state.quickLook = QuickLookPayload(item: order[(index + 1) % order.count])
+            }
+        }
     }
 
     private var header: some View {
@@ -187,6 +221,9 @@ struct QuickLookOverlay: View {
             }
             Spacer()
             HStack(spacing: 6) {
+                headerButton(indexSheet ? "list.bullet" : "square.grid.2x2", help: "Toggle index sheet") { indexSheet.toggle(); slideshow = false }
+                headerButton(slideshow ? "pause.fill" : "play.fill", help: "Toggle slideshow") { slideshow.toggle(); indexSheet = false }
+                headerButton("arrow.up.left.and.arrow.down.right", help: "Expand preview") { fullscreen.toggle() }
                 headerButton("chevron.left", help: "Previous (←)") { state.stepQuickLook(-1) }
                 headerButton("chevron.right", help: "Next (→)") { state.stepQuickLook(1) }
             }

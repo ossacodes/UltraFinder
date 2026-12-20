@@ -50,13 +50,14 @@ enum FileSystemService {
         .fileSizeKey, .creationDateKey, .contentModificationDateKey, .contentTypeKey, .tagNamesKey, .addedToDirectoryDateKey
     ]
 
-    static func list(directory: URL, includeHidden: Bool) throws -> [FileItem] {
+    static func list(directory: URL, includeHidden: Bool, countFolders: Bool = true) throws -> [FileItem] {
         let fm = FileManager.default
-        let urls = try fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: resourceKeys, options: [])
+        let urls = try fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: resourceKeys,
+                                             options: includeHidden ? [] : [.skipsHiddenFiles])
         var items: [FileItem] = []
         items.reserveCapacity(urls.count)
         for url in urls {
-            guard let item = makeItem(url: url, includeHidden: includeHidden) else { continue }
+            guard let item = makeItem(url: url, includeHidden: includeHidden, countFolder: countFolders) else { continue }
             if !includeHidden && item.isHidden { continue }
             items.append(item)
         }
@@ -78,7 +79,7 @@ enum FileSystemService {
         let tags = values?.tagNames ?? []
         let name = url.lastPathComponent
         var childCount: Int? = nil
-        if kind == .folder && countFolder {
+        if kind == .folder && countFolder && !isProtectedHomeFolder(url) {
             childCount = countChildren(of: url, includeHidden: includeHidden)
         }
         var finderInfo = [UInt8](repeating: 0, count: 32)
@@ -98,6 +99,13 @@ enum FileSystemService {
             demoNodeID: nil,
             isPackage: isPackage, customIcon: hasIcon
         )
+    }
+
+    static func isProtectedHomeFolder(_ url: URL) -> Bool {
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        return ["Downloads", "Documents", "Desktop", "Movies", "Music", "Pictures"].contains {
+            home.appendingPathComponent($0, isDirectory: true).standardizedFileURL.path == url.standardizedFileURL.path
+        }
     }
 
     static func countChildren(of directory: URL, includeHidden: Bool) -> Int {

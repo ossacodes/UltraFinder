@@ -3,15 +3,20 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 enum ItemEditor: Identifiable {
-    case icon(URL), tags([URL]), access(URL), automation([URL]), markup(URL)
+    case trim(URL), imageTools(URL), properties(URL), icon(URL), tags([URL]), access(URL), automation([URL]), markup(URL), burn([URL]), globalTag(String)
     var id: String { String(describing: self) }
     @ViewBuilder var body: some View {
         switch self {
+        case .trim(let url): MediaTrimEditor(url: url)
+        case .imageTools(let url): ImageToolsEditor(url: url)
+        case .properties(let url): PropertiesEditor(url: url)
         case .icon(let url): IconEditor(url: url)
         case .tags(let urls): TagEditor(urls: urls)
         case .access(let url): AccessEditor(url: url)
         case .automation(let urls): AutomationPicker(urls: urls)
         case .markup(let url): MarkupEditor(url: url)
+        case .burn(let urls): DiscBurnEditor(urls: urls)
+        case .globalTag(let tag): TagMaintenanceEditor(tag: tag)
         }
     }
 }
@@ -204,6 +209,26 @@ enum FileAccess {
         }
         return mode.intValue
     }
+    static func changeContents(_ root: URL, mode: Int) -> Int {
+        guard let iterator = FileManager.default.enumerator(at: root, includingPropertiesForKeys: [.isSymbolicLinkKey]) else { return 1 }
+        var failed = 0
+        var children = [URL]()
+        while let url = iterator.nextObject() as? URL {
+            if (try? url.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true {
+                iterator.skipDescendants()
+                continue
+            }
+            children.append(url)
+        }
+        for url in children.reversed() {
+            do {
+                let original = try read(url)
+                try change(url, mode: mode, original: original)
+            } catch { failed += 1 }
+        }
+        return failed
+    }
+
     static func change(_ url: URL, mode: Int, original: Int) throws {
         let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
         guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EACCES) }
@@ -223,9 +248,13 @@ struct AccessEditor: View {
     @Environment(\.dismiss) private var dismiss
     @State private var mode = 0
     @State private var original: Int?
+    @State private var applyEnclosed = false
     @State private var owner = ""
     @State private var group = ""
     @State private var error = ""
+    @State private var acl = ""
+    @State private var originalACL: String?
+    @State private var busy = false
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             Label("Permissions", systemImage: "lock.shield").font(.title3.bold())
@@ -248,18 +277,50 @@ struct AccessEditor: View {
                     }
                 }
             }.padding(15).background(.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 12))
-            Text("Changes apply only to this item. Additional access rules may apply.").font(.caption).foregroundStyle(.secondary)
+            if url.hasDirectoryPath {
+                Toggle("Apply to enclosed items", isOn: $applyEnclosed)
+            }
+            DisclosureGroup("Advanced access rules") {
+                if originalACL != nil {
+                    TextEditor(text: $acl).font(.system(size: 11, design: .monospaced))
+                        .frame(height: 95).border(.secondary.opacity(0.25))
+                    Text("Uses the macOS ACL text format. Changes can affect access to this item.")
+                        .font(.caption).foregroundStyle(.secondary)
+                } else {
+                    Text("Access rules are unavailable.").font(.caption).foregroundStyle(.secondary)
+                }
+            }
             if !error.isEmpty { Text(error).foregroundStyle(.orange) }
             HStack {
                 Spacer()
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
                 Button("Apply") {
                     guard let original else { return }
-                    do { try FileAccess.change(url, mode: mode, original: original); dismiss() }
-                    catch { self.error = error.localizedDescription }
-                }.disabled(original == nil || original == mode).keyboardShortcut(.defaultAction)
+                    if applyEnclosed {
+                        let alert = NSAlert()
+                        alert.messageText = "Apply permissions to enclosed items?"
+                        alert.informativeText = "This changes permissions throughout the folder."
+                        alert.addButton(withTitle: "Cancel")
+                        alert.addButton(withTitle: "Apply")
+                        guard alert.runModal() == .alertSecondButtonReturn else { return }
+                    }
+                    busy = true
+                    let newMode = mode, recurse = applyEnclosed, rules = acl, oldRules = originalACL
+                    Task {
+                        do {
+                            let failures = try await Task.detached {
+                                let count = recurse ? FileAccess.changeContents(url, mode: newMode) : 0
+                                if newMode != original { try FileAccess.change(url, mode: newMode, original: original) }
+                                if let oldRules, rules != oldRules { try FileACL.write(rules, to: url) }
+                                return count
+                            }.value
+                            if failures > 0 { self.error = "\(failures) items could not be changed."; busy = false; return }
+                            dismiss()
+                        } catch { self.error = error.localizedDescription; busy = false }
+                        }
+                }.disabled(busy || original == nil || (original == mode && originalACL == acl && !applyEnclosed)).keyboardShortcut(.defaultAction)
             }
-        }.padding(22).frame(width:410)
+        }.padding(22).frame(width:410).disabled(busy).interactiveDismissDisabled(busy)
         .onAppear {
             do {
                 let values = try FileManager.default.attributesOfItem(atPath: url.path)
@@ -267,6 +328,8 @@ struct AccessEditor: View {
                 group = "Group · " + (values[.groupOwnerAccountName] as? String ?? "—")
                 mode = try FileAccess.read(url)
                 original = mode
+                originalACL = try? FileACL.read(url)
+                acl = originalACL ?? ""
             } catch { self.error = error.localizedDescription }
         }
     }

@@ -50,6 +50,17 @@ xcrun --sdk macosx swift build
 # Includes temporary-file checks for renaming, undo, tags, permissions, media export and icons.
 ```
 
+### Local Finder features
+
+- File conflicts, transfer progress, spring-loaded folders, marquee selection, and tab and sidebar reordering.
+- Per-folder views, free icon positioning, desktop stacks, adjustable list columns, and independent path and status bars.
+- Quick Look indexing and slideshows, image cropping and resizing, background removal, markup, and media trimming.
+- Spotlight filters, native saved-search import and export, tag editing, and indexed local tag renaming and coloring.
+- Get Info windows, folder sizes, permissions and ACLs, stationery files, Trash restoration, disk-image mounting, and disc burning.
+- Custom keyboard shortcuts, startup folders, window restoration, and accessibility support.
+
+Spotlight features depend on indexing. Disc burning requires a writable drive and media. Network features are deferred.
+
 ---
 
 ## Features

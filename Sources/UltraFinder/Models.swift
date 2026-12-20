@@ -4,13 +4,13 @@ import UniformTypeIdentifiers
 
 // MARK: - Modes & sidebar
 
-enum DataMode: String, CaseIterable, Identifiable {
+enum DataMode: String, Codable, CaseIterable, Identifiable {
     case demo, live
     var id: String { rawValue }
     var title: String { self == .demo ? "Demo" : "Live Mac" }
 }
 
-enum SidebarLocation: String, CaseIterable, Identifiable, Hashable {
+enum SidebarLocation: String, Codable, CaseIterable, Identifiable, Hashable {
     case downloads, documents, desktop, applications, icloud, home, airdrop, network
 
     var id: String { rawValue }
@@ -77,7 +77,7 @@ enum SidebarIconKind: String {
 
 // MARK: - View options
 
-enum ViewMode: String, CaseIterable, Identifiable {
+enum ViewMode: String, Codable, CaseIterable, Identifiable {
     case grid, list, columns, gallery
     var id: String { rawValue }
     var title: String {
@@ -227,6 +227,11 @@ struct FileItem: Identifiable, Hashable {
 
     var isFolder: Bool { kind == .folder }
 
+    func displayName(showExtension: Bool) -> String {
+        guard !showExtension, !isFolder, !name.hasPrefix("."), !(name as NSString).pathExtension.isEmpty else { return name }
+        return (name as NSString).deletingPathExtension
+    }
+
     var countText: String? {
         guard kind == .folder, let c = childCount else { return nil }
         return "\(c) \(c == 1 ? "Item" : "Items")"
@@ -256,7 +261,7 @@ struct FileItem: Identifiable, Hashable {
 
 // MARK: - Navigation & overlays
 
-struct HistoryEntry: Equatable {
+struct HistoryEntry: Codable, Equatable {
     var mode: DataMode
     var location: SidebarLocation
     var demoNodeID: UUID?
@@ -270,6 +275,7 @@ enum ActiveSheet: Identifiable {
     case goToFolder
     case settings
     case shortcuts
+    case keyboardCustomization
 
     var id: String {
         switch self {
@@ -278,6 +284,7 @@ enum ActiveSheet: Identifiable {
         case .goToFolder: return "go-to"
         case .settings: return "settings"
         case .shortcuts: return "shortcuts"
+        case .keyboardCustomization: return "keyboard-customization"
         }
     }
 }

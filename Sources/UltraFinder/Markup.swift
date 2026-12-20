@@ -1,17 +1,32 @@
 import SwiftUI
 import PDFKit
 
+enum MarkupTool: String, CaseIterable {
+    case pen = "Pen", line = "Line", rectangle = "Rectangle", ellipse = "Ellipse", text = "Text", signature = "Signature"
+}
+
 struct InkStroke {
     var page: Int
     var color: NSColor
     var points: [CGPoint]
+    var tool: MarkupTool = .pen
+    var text = ""
     static func width(_ size: CGSize) -> CGFloat { max(size.width, size.height) * 0.005 }
     func path(_ size: CGSize) -> NSBezierPath {
         let result = NSBezierPath()
         result.lineWidth = Self.width(size)
         result.lineCapStyle = .round
         result.lineJoinStyle = .round
-        for (index,p) in points.enumerated() {
+        if let first = points.first, let last = points.last, [.rectangle, .ellipse].contains(tool) {
+            let a = CGPoint(x: first.x * size.width, y: (1-first.y) * size.height)
+            let b = CGPoint(x: last.x * size.width, y: (1-last.y) * size.height)
+            let rect = CGRect(x: min(a.x,b.x), y: min(a.y,b.y), width: abs(a.x-b.x), height: abs(a.y-b.y))
+            let shape = tool == .rectangle ? NSBezierPath(rect: rect) : NSBezierPath(ovalIn: rect)
+            shape.lineWidth = result.lineWidth
+            return shape
+        }
+        let vertices = tool == .line ? [points.first, points.last].compactMap { $0 } : points
+        for (index,p) in vertices.enumerated() {
             let translated = CGPoint(x: p.x * size.width, y: (1-p.y) * size.height)
             if index == 0 { result.move(to: translated) } else { result.line(to: translated) }
         }
@@ -32,6 +47,16 @@ enum AnnotationExport {
                     throw FileSystemError.generic("Open rotated pages in Preview to mark them up.")
                 }
                 let bounds = page.bounds(for: .cropBox)
+                if [.text, .signature].contains(line.tool), let point = line.points.first {
+                    let rect = CGRect(x: bounds.minX + point.x * bounds.width, y: bounds.minY + (1-point.y) * bounds.height - 24, width: min(220, bounds.width * 0.5), height: 24)
+                    let annotation = PDFAnnotation(bounds: rect, forType: .freeText, withProperties: nil)
+                    annotation.contents = line.text
+                    annotation.font = line.tool == .signature ? NSFont(name: "SnellRoundhand", size: 18) : NSFont.systemFont(ofSize: 16)
+                    annotation.fontColor = line.color
+                    annotation.color = .clear
+                    page.addAnnotation(annotation)
+                    continue
+                }
                 let annotation = PDFAnnotation(bounds: bounds, forType:.ink,withProperties:nil)
                 annotation.color = line.color
                 let border = PDFBorder()
@@ -51,7 +76,13 @@ enum AnnotationExport {
             NSGraphicsContext.saveGraphicsState()
             NSGraphicsContext.current = context
             context.cgContext.draw(source, in: CGRect(origin:.zero, size:canvas.size))
-            for line in strokes { line.color.setStroke(); line.path(canvas.size).stroke() }
+            for line in strokes {
+                if [.text, .signature].contains(line.tool), let point = line.points.first {
+                    let font = line.tool == .signature ? (NSFont(name: "SnellRoundhand", size: 24) ?? .systemFont(ofSize: 24)) : .systemFont(ofSize: 22)
+                    (line.text as NSString).draw(at: CGPoint(x: point.x * canvas.size.width, y: (1-point.y) * canvas.size.height - 24),
+                                                 withAttributes: [.font: font, .foregroundColor: line.color])
+                } else { line.color.setStroke(); line.path(canvas.size).stroke() }
+            }
             NSGraphicsContext.restoreGraphicsState()
             data = canvas.representation(using:.png,properties:[:])
         }
@@ -73,6 +104,8 @@ struct MarkupEditor: View {
     @State private var page = 0
     @State private var pages = 1
     @State private var color = Color.red
+    @State private var tool = MarkupTool.pen
+    @State private var labelText = ""
     @State private var error = ""
     var body: some View {
         VStack(spacing: 15) {
@@ -88,23 +121,41 @@ struct MarkupEditor: View {
                     Button { page += 1; loadPage() } label: { Image(systemName: "chevron.right") }.disabled(page+1 == pages)
                 }
             }
+            HStack {
+                Picker("Tool", selection: $tool) {
+                    ForEach(MarkupTool.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                }.pickerStyle(.segmented)
+            }
+            if [.text, .signature].contains(tool) {
+                TextField(tool == .signature ? "Signature name" : "Text to place", text: $labelText).textFieldStyle(.roundedBorder)
+            }
             if let image {
                 Image(nsImage: image).resizable().scaledToFit()
                     .overlay {
                         GeometryReader { geo in
                             Canvas { context,size in
                                 for stroke in strokes + [line].compactMap({$0}) where stroke.page == page {
-                                    var path = Path()
-                                    path.addLines(stroke.points.map { CGPoint(x:$0.x*size.width,y:$0.y*size.height) })
-                                    context.stroke(path,with:.color(Color(nsColor:stroke.color)),
-                                                   style:StrokeStyle(lineWidth:InkStroke.width(size),lineCap:.round,lineJoin:.round))
+                                    let points = stroke.points.map { CGPoint(x:$0.x*size.width,y:$0.y*size.height) }
+                                    if let first = points.first, [.text, .signature].contains(stroke.tool) {
+                                        context.draw(Text(stroke.text).font(stroke.tool == .signature ? .custom("SnellRoundhand", size: 24) : .system(size: 20)).foregroundColor(Color(nsColor: stroke.color)), at: first, anchor: .topLeading)
+                                    } else {
+                                        var path = Path()
+                                        if let a = points.first, let b = points.last, [.rectangle, .ellipse].contains(stroke.tool) {
+                                            let rect = CGRect(x: min(a.x,b.x), y: min(a.y,b.y), width: abs(a.x-b.x), height: abs(a.y-b.y))
+                                            path = stroke.tool == .rectangle ? Path(rect) : Path(ellipseIn: rect)
+                                        } else if stroke.tool == .line, let a = points.first, let b = points.last {
+                                            path.addLines([a,b])
+                                        } else { path.addLines(points) }
+                                        context.stroke(path,with:.color(Color(nsColor:stroke.color)),
+                                                       style:StrokeStyle(lineWidth:InkStroke.width(size),lineCap:.round,lineJoin:.round))
+                                    }
                                 }
                             }.contentShape(Rectangle()).gesture(DragGesture(minimumDistance: 1)
                                 .onChanged { value in
-                                    if line == nil { line = InkStroke(page:page,color:NSColor(color),points:[]) }
+                                    if line == nil { line = InkStroke(page:page,color:NSColor(color),points:[],tool:tool,text:labelText) }
                                     line?.points.append(CGPoint(x:min(1,max(0,value.location.x/geo.size.width)),y:min(1,max(0,value.location.y/geo.size.height))))
                                 }.onEnded { _ in
-                                    if let line, line.points.count > 1 { strokes.append(line) }
+                                    if let line, line.points.count > 1 || ([.text, .signature].contains(line.tool) && !line.text.isEmpty) { strokes.append(line) }
                                     line = nil
                                 })
                         }

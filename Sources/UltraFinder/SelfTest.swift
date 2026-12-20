@@ -346,6 +346,23 @@ extension SelfTest {
         check("Undo restores the original file names", files.allSatisfy { fm.fileExists(atPath:$0.path) })
         _ = try redo.repeatAction()
         check("Redo reapplies a rename",plan.allSatisfy { fm.fileExists(atPath:$0.to.path) })
+        let replacementSource = base.appendingPathComponent("replacement-source")
+        let replacementTarget = base.appendingPathComponent("replacement-target")
+        let replacementBackup = base.appendingPathComponent("replacement-backup")
+        try Data("new".utf8).write(to: replacementSource)
+        try Data("old".utf8).write(to: replacementTarget)
+        try fm.moveItem(at: replacementTarget, to: replacementBackup)
+        try fm.moveItem(at: replacementSource, to: replacementTarget)
+        let replacementUndo = UndoRecord(moves: [FileMove(from: replacementSource, to: replacementTarget)], created: [],
+                                         replaced: [FileMove(from: replacementTarget, to: replacementBackup)])
+        let replacementRedo = try replacementUndo.restore()
+        check("Undo replacement restores both originals",
+              (try? Data(contentsOf: replacementSource)) == Data("new".utf8) &&
+              (try? Data(contentsOf: replacementTarget)) == Data("old".utf8))
+        _ = try replacementRedo.repeatAction()
+        check("Redo replacement preserves the backup",
+              (try? Data(contentsOf: replacementTarget)) == Data("new".utf8) &&
+              (try? Data(contentsOf: replacementBackup)) == Data("old".utf8))
         let stale = UndoRecord(moves:plan,created:[])
         try fm.moveItem(at:plan[0].to,to:files[0])
         try Data("replacement".utf8).write(to:plan[0].to)
@@ -367,12 +384,94 @@ extension SelfTest {
         defer { board.releaseGlobally() }
         FileClipboard.write(files,cut:false,board:board)
         check("File clipboard round-trips multiple URLs",FileClipboard.read(board).map(\.path) == files.map(\.path))
+        if case .use(let target) = ConflictResolution.destination(for: files[0], in: folder) {
+            check("Conflict-free destination preserves name", target.lastPathComponent == files[0].lastPathComponent)
+        } else { check("Conflict-free destination preserves name", false) }
+        let mergeSource = try FileSystemService.createFolder(in: base, named: "Merge Source")
+        let mergeTarget = try FileSystemService.createFolder(in: base, named: "Merge Target")
+        try Data("source".utf8).write(to: mergeSource.appendingPathComponent("same.txt"))
+        try Data("target".utf8).write(to: mergeTarget.appendingPathComponent("same.txt"))
+        try Data("new".utf8).write(to: mergeSource.appendingPathComponent("new.txt"))
+        let merged = try ConflictResolution.merge(mergeSource, into: mergeTarget, move: false)
+        check("Merge preserves existing files and copies new files", merged.created.count == 2 && (try? String(contentsOf: mergeTarget.appendingPathComponent("same.txt"), encoding: .utf8)) == "target")
+        try UndoRecord(moves: [], created: merged.created).restore()
+        check("Merge undo preserves original destination", FileManager.default.fileExists(atPath: mergeTarget.appendingPathComponent("same.txt").path) && !FileManager.default.fileExists(atPath: mergeTarget.appendingPathComponent("new.txt").path))
+        try FinderProperties.saveComment("Local note", at: files[0])
+        check("Finder comment round-trips", FinderProperties.comment(files[0]) == "Local note")
+        var hiddenExtension = URLResourceValues()
+        hiddenExtension.hasHiddenExtension = true
+        var propertyURL = files[0]
+        try propertyURL.setResourceValues(hiddenExtension)
+        check("Extension visibility persists", (try? propertyURL.resourceValues(forKeys: [.hasHiddenExtensionKey]).hasHiddenExtension) == true)
+        let savedJournal = TrashJournal.entries
+        defer { TrashJournal.save(savedJournal) }
+        let journalSource = base.appendingPathComponent("Journal.txt")
+        let journalTarget = base.appendingPathComponent("JournalMoved.txt")
+        try Data("journal".utf8).write(to: journalSource)
+        try FileManager.default.moveItem(at: journalSource, to: journalTarget)
+        TrashJournal.record([FileMove(from: journalSource, to: journalTarget)])
+        check("Trash journal records file identity", TrashJournal.entries.contains { $0.trashed == journalTarget && $0.stillExists })
+        try TrashJournal.restore(journalTarget)
+        check("Journal restores original location", FileManager.default.fileExists(atPath: journalSource.path) && !FileManager.default.fileExists(atPath: journalTarget.path))
+        let queue = TransferQueue()
+        check("Transfer queue prevents concurrent starts", queue.begin(2) && !queue.begin(1))
+        queue.cancelled = true
+        queue.finish()
+        check("Transfer queue releases after cancellation", !queue.running && !queue.visible)
+        let totalSize = try FolderSize.calculate(base)
+        check("Recursive folder size includes allocated file data", totalSize > 0)
         let original = try FileAccess.read(files[0])
+        let chord = KeyChord("g", [.command, .shift])
+        let chordData = try JSONEncoder().encode(chord)
+        check("Shortcut preserves key and modifiers", (try? JSONDecoder().decode(KeyChord.self, from: chordData)) == chord)
+        let sidebar = SidebarLocation.favourites
+        if let first = sidebar.first, let last = sidebar.last {
+            let reordered = SidebarOrdering.moving(last, before: first, in: sidebar)
+            check("Sidebar reorder retains every location", reordered.first == last && Set(reordered) == Set(sidebar))
+            let restored = SidebarOrdering.ordered(sidebar, stored: reordered.map(\.rawValue).joined(separator: ","))
+            check("Sidebar order restores from preferences", restored == reordered)
+        }
+        try Stationery.set(true, at: files[0])
+        check("Stationery flag is stored", Stationery.isStationery(files[0]))
+        let stationeryCopy = try Stationery.makeCopy(files[0])
+        check("Stationery creates an editable copy", FileManager.default.fileExists(atPath: stationeryCopy.path) && !Stationery.isStationery(stationeryCopy) && Stationery.isStationery(files[0]))
+        try Stationery.set(false, at: files[0])
+        let staged = base.appendingPathComponent("Disc Stage", isDirectory: true)
+        try DiscBurn.stage([files[0], files[0]], in: staged)
+        let stagedCount = try FileManager.default.contentsOfDirectory(atPath: staged.path).count
+        check("Disc staging preserves colliding names", stagedCount == 2)
+        check("Disc command handles successful completion", (try? DiscBurn.burn(staged, tool: URL(fileURLWithPath: "/usr/bin/true"))) != nil)
+        check("Disc command reports failure", (try? DiscBurn.burn(staged, tool: URL(fileURLWithPath: "/usr/bin/false"))) == nil)
+        let saved = base.appendingPathComponent("Example.savedSearch")
+        let query = "kMDItemFSName == 'UltraFinder-No-Match-\(UUID().uuidString)'"
+        let plist: [String:Any] = ["RawQuery": query, "SearchScopes": [base.path]]
+        let plistData = try PropertyListSerialization.data(fromPropertyList: plist, format: .binary, options: 0)
+        try plistData.write(to: saved)
+        let native = try NativeSmartFolder.read(saved)
+        check("Native saved search reads query and scope", native.query == query && native.scopes == [base.path])
+        let nativeResults = try native.results(hidden: false)
+        check("Native saved search executes through Spotlight", nativeResults.isEmpty)
+        let exported = base.appendingPathComponent("Export.savedSearch")
+        let exportSearch = FolderSearch(name: "Export", directory: base, text: "UltraFinder-No-Match", scope: .deep)
+        try NativeSmartFolder.make(exportSearch).write(to: exported)
+        let imported = try NativeSmartFolder.read(exported)
+        check("Finder search export preserves scope and query", imported.scopes == [base.path] && imported.query.contains("UltraFinder-No-Match"))
         try FileAccess.change(files[0],mode:0o600,original:original)
         check("Permissions saved on disk", (try? FileAccess.read(files[0])) == 0o600)
         try FileAccess.change(files[0],mode:original,original:0o600)
+        if let rules = try? FileACL.read(files[0]), !rules.isEmpty {
+            check("ACL text round-trips on a temporary file", (try? FileACL.write(rules, to: files[0])) != nil)
+        } else {
+            check("ACL text is readable on a temporary file", (try? FileACL.read(files[0])) != nil)
+        }
         let link = base.appendingPathComponent("link")
         try fm.createSymbolicLink(at:link,withDestinationURL:files[0])
+        check("ACL editor refuses symbolic links", (try? FileACL.read(link)) == nil)
+        try FinderTags.edit([files[0]], adding: ["UF Old", "UF Other"], removing: [])
+        try TagMaintenance.rewrite(files[0], from: "UF Old", to: "UF New", color: 4)
+        let updatedTags = try TagMaintenance.tags(files[0])
+        check("Tag rename preserves other tags and native color", updatedTags.contains("UF New\n4") && updatedTags.contains { TagMaintenance.name($0) == "UF Other" })
+        try FinderTags.edit([files[0]], adding: [], removing: ["UF New", "UF Other"])
         check("Permissions refuse symlinks",(try? FileAccess.read(link)) == nil && (try? FileAccess.change(link,mode:0o700,original:original)) == nil)
         try FinderTags.edit(files, adding:["UF Sample","UF Second"], removing:[])
         try FinderTags.edit(files, adding:[], removing:["UF Second"])
@@ -387,6 +486,16 @@ extension SelfTest {
         let encoded = try JSONEncoder().encode(search)
         let decoded = try JSONDecoder().decode(FolderSearch.self,from:encoded)
         check("Smart Folder retains combined search rules",decoded == search)
+        var advanced = SearchRules()
+        advanced.criteria = [.init(field: .name, value: "Ocean"), .init(field: .tag, value: "Blue")]
+        for mode in SearchRules.Match.allCases {
+            advanced.match = mode
+            let query = NSMetadataQuery()
+            query.predicate = FolderSearch(name: "Advanced", rules: advanced).predicate
+            check("Spotlight accepts \(mode.rawValue) criteria", query.predicate != nil)
+        }
+        let legacy = try JSONDecoder().decode(SearchRules.self, from: Data("{}".utf8))
+        check("Older saved search rules decode", legacy.criteria.isEmpty && legacy.match == .all)
         let single = FolderSearch(name:"Simple",text:"file")
         check("One Spotlight rule does not use compound predicate", !(single.predicate is NSCompoundPredicate))
         for query in [single,search,FolderSearch(name:"Recent",recent:true), FolderSearch(name:"Tag",rules:SearchRules(tag:"Blue"))] {
@@ -417,6 +526,16 @@ extension SelfTest {
         check("Collapsed groups excluded from selection",Set(section.items.map(\.id)).isDisjoint(with:second.orderedItems.map(\.id)))
         second.toggleStack(section.title)
         check("Expanded group reappears",second.orderedItems.count == second.items.count)
+        let snapped = IconPosition(x: 43, y: 79).snapped(width: 40, height: 50)
+        check("Icon positions snap to grid", snapped == IconPosition(x: 40, y: 100))
+        var columns = ViewOptions()
+        columns.extraColumns = [.created, .tags]
+        columns.columnOrder = [.tags, .created, .modified, .size, .kind]
+        check("List column order and visibility", columns.columns == [.tags, .created, .modified, .size, .kind])
+        browser.saveSessionTab()
+        let session = WindowSession(tabs: browser.tabs, active: browser.activeTabID, frame: CGRect(x: 1, y: 2, width: 900, height: 700))
+        let restoredSession = try JSONDecoder().decode(WindowSession.self, from: JSONEncoder().encode(session))
+        check("Window session preserves tabs and selection", restoredSession.tabs.count == session.tabs.count && restoredSession.active == session.active)
         let layout = ViewOptions(group:.kind,iconSize:88,spacing:12)
         let loaded = try JSONDecoder().decode(ViewOptions.self,from:JSONEncoder().encode(layout))
         check("View settings persist",layout == loaded)
@@ -451,6 +570,20 @@ extension SelfTest {
         for y in 0..<92 { for x in 0..<160 { canvas.setColor(NSColor(deviceRed: 0.1, green: 0.3, blue: 0.9, alpha: 1),atX:x,y:y) } }
         let original = canvas.representation(using:.png,properties:[:])!
         try original.write(to:source)
+        let resized = try ImageTools.export(source, width: 80)
+        let resizedPixels = NSBitmapImageRep(data: try Data(contentsOf: resized))
+        check("Image resize preserves aspect ratio", resizedPixels?.pixelsWide == 80 && resizedPixels?.pixelsHigh == 46)
+        check("Image resize leaves original untouched", (try? Data(contentsOf: source)) == original)
+        check("Invalid resize rejected", (try? ImageTools.export(source, width: 0)) == nil)
+        let crop = ImageCrop(left: 0.25, top: 0.25, right: 0.75, bottom: 0.75)
+        let cropped = try ImageTools.export(source, crop: crop)
+        let cropPixels = NSBitmapImageRep(data: try Data(contentsOf: cropped))
+        check("Crop exports requested dimensions", cropPixels?.pixelsWide == 80 && cropPixels?.pixelsHigh == 46)
+        check("Invalid crop rejected", (try? ImageTools.export(source, crop: ImageCrop(left: 0.8, right: 0.2))) == nil)
+        let marquee = MarqueeGeometry.rect(CGPoint(x: 30, y: 30), CGPoint(x: 5, y: 5))
+        check("Marquee selects intersecting items in either direction",
+              MarqueeGeometry.hits(marquee, frames: ["a": CGRect(x: 8, y: 8, width: 10, height: 10),
+                                                    "b": CGRect(x: 40, y: 40, width: 10, height: 10)]) == ["a"])
         let rotated = try MediaExport.left.run([source])
         let pixels = NSBitmapImageRep(data:try Data(contentsOf:rotated))
         check("Rotate Left swaps image dimensions",pixels?.pixelsWide == 92 && pixels?.pixelsHigh == 160)
@@ -459,6 +592,9 @@ extension SelfTest {
         let jpeg = try MediaExport.jpeg.run([source])
         let png = try MediaExport.png.run([jpeg])
         check("JPEG and PNG convert without overwriting",NSImage(contentsOf:jpeg) != nil && png != source && NSImage(contentsOf:png) != nil)
+        let heic = try ImageTools.export(source, format: .heic)
+        let heicPixels = NSBitmapImageRep(data: try Data(contentsOf: heic))
+        check("HEIC export preserves image dimensions", heicPixels?.pixelsWide == 160 && heicPixels?.pixelsHigh == 92)
         let pdf = try MediaExport.pdf.run([source,rotated])
         check("Create two-page PDF",PDFDocument(url:pdf)?.pageCount == 2)
         let merged = try MediaExport.pdf.run([pdf,jpeg])
@@ -470,6 +606,9 @@ extension SelfTest {
         let center = markedRep?.colorAt(x:80,y:46)?.redComponent ?? 0
         let outside = markedRep?.colorAt(x:80,y:36)?.redComponent ?? 1
         check("Image markup adds ink at correct location", center > outside + 0.2 && outside < 0.2)
+        let shape = InkStroke(page: 0, color: .red, points: [CGPoint(x: 0.1, y: 0.1), CGPoint(x: 0.9, y: 0.9)], tool: .rectangle)
+        let shaped = try AnnotationExport.save(url: source, strokes: [shape])
+        check("Shape markup exports a separate image", FileManager.default.fileExists(atPath: shaped.path) && shaped != source)
         let markedPDF = try AnnotationExport.save(url:pdf,strokes:[stroke])
         check("PDF markup saves a separate ink annotation",PDFDocument(url:markedPDF)?.page(at:0)?.annotations.count == 1 && PDFDocument(url:pdf)?.page(at:0)?.annotations.count == 0)
         check("Image original unchanged",(try? Data(contentsOf:source)) == original)

@@ -127,7 +127,7 @@ struct ColumnsModeView: View {
         return HStack(spacing: 8) {
             ItemMiniIcon(item: item, size: 21)
                 .frame(width: 24, height: 24)
-            Text(item.name)
+            Text(item.displayName(showExtension: state.showExtensions))
                 .font(Theme.font(13, selected ? .semibold : .regular))
                 .foregroundColor(selected ? .white : Theme.itemLabel)
                 .lineLimit(1)
@@ -175,7 +175,7 @@ struct ColumnsModeView: View {
             if let item {
                 ItemVisual(item: item, folderWidth: 84, glyphSize: 68)
                     .padding(.top, 36)
-                Text(item.name)
+                Text(item.displayName(showExtension: state.showExtensions))
                     .font(Theme.font(15, .semibold))
                     .foregroundColor(.white.opacity(0.94))
                     .multilineTextAlignment(.center)

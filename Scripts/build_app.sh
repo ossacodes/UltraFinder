@@ -72,6 +72,12 @@ cat > "$APP/Contents/Info.plist" <<PLIST
     <true/>
     <key>NSPrincipalClass</key>
     <string>NSApplication</string>
+    <key>NSDownloadsFolderUsageDescription</key>
+    <string>UltraFinder needs access to browse and manage your Downloads.</string>
+    <key>NSDocumentsFolderUsageDescription</key>
+    <string>UltraFinder needs access to browse and manage your Documents.</string>
+    <key>NSDesktopFolderUsageDescription</key>
+    <string>UltraFinder needs access to browse and manage your Desktop.</string>
     <key>NSHumanReadableCopyright</key>
     <string>UltraFinder — a native macOS file browser built with SwiftUI and AppKit.</string>
     <key>NSSupportsAutomaticGraphicsSwitching</key>

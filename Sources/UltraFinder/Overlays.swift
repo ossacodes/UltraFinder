@@ -360,6 +360,8 @@ struct SheetOverlay: View {
                         SettingsSheet(maxContentHeight: contentHeight)
                     case .shortcuts:
                         ShortcutsSheet(maxContentHeight: contentHeight)
+                    case .keyboardCustomization:
+                        KeyboardCustomization()
                     case nil:
                         EmptyView()
                     }
@@ -713,6 +715,8 @@ struct GlassSegmentedOption: View {
 
 struct SettingsSheet: View {
     @EnvironmentObject private var state: AppState
+    @AppStorage("uf.springLoading") private var springLoading = true
+    @AppStorage("uf.springDelay") private var springDelay = 0.8
     var maxContentHeight: CGFloat = 480
 
     var body: some View {
@@ -758,6 +762,17 @@ struct SettingsSheet: View {
                             toggleRow("Show status bar", subtitle: "Breadcrumbs, item totals and available disk space", isOn: state.showStatusBar) {
                                 state.showStatusBar.toggle()
                             }
+                            Toggle("Show path bar", isOn: $state.showPathBar)
+                            Toggle("Show all filename extensions", isOn: $state.showExtensions)
+                            Toggle("Warn before changing a filename extension", isOn: $state.warnOnExtensionChange)
+                            Toggle("Open folders while dragging", isOn: $springLoading)
+                            if springLoading {
+                                HStack {
+                                    Text("Drag delay")
+                                    Slider(value: $springDelay, in: 0.3...3, step: 0.1)
+                                    Text(String(format: "%.1f s", springDelay)).monospacedDigit()
+                                }.font(.caption)
+                            }
                             Divider().overlay(Color.white.opacity(0.08))
                             HStack {
                                 VStack(alignment: .leading, spacing: 2) {
@@ -783,6 +798,31 @@ struct SettingsSheet: View {
                                 }
                             }
                             Divider().overlay(Color.white.opacity(0.08))
+                            Toggle("Restore windows on launch", isOn: Binding(
+                                get: { UserDefaults.standard.bool(forKey: "uf.restoreWindows") },
+                                set: { UserDefaults.standard.set($0, forKey: "uf.restoreWindows"); state.objectWillChange.send() }
+                            ))
+                            Toggle("Remove tracked Trash items after 30 days", isOn: Binding(
+                                get: { UserDefaults.standard.bool(forKey: "uf.autoTrash") },
+                                set: { UserDefaults.standard.set($0, forKey: "uf.autoTrash"); state.objectWillChange.send() }
+                            ))
+                            HStack {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text("New window folder").font(.headline)
+                                    Text(UserDefaults.standard.string(forKey: "uf.startupFolder") ?? "Home")
+                                        .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                                }
+                                Spacer()
+                                Button("Choose…") {
+                                    let panel = NSOpenPanel()
+                                    panel.canChooseDirectories = true
+                                    panel.canChooseFiles = false
+                                    if panel.runModal() == .OK, let url = panel.url {
+                                        UserDefaults.standard.set(url.path, forKey: "uf.startupFolder")
+                                    }
+                                }
+                                Button("Reset") { UserDefaults.standard.removeObject(forKey: "uf.startupFolder") }
+                            }
                             toggleRow("Inspector panel", subtitle: "Metadata, tags and SHA-256 checksum sidebar", isOn: state.showInspector) {
                                 state.toggleInspector()
                             }
@@ -917,6 +957,7 @@ struct ShortcutsSheet: View {
         SheetCard(title: "Keyboard Shortcuts", subtitle: "Everything is one keystroke away", icon: "keyboard", width: 640) {
             ScrollView(.vertical, showsIndicators: false) {
                 VStack(alignment: .leading, spacing: 16) {
+                    Button("Customize Shortcuts…") { state.activeSheet = .keyboardCustomization }
                     ForEach(groups, id: \.0) { group, rows in
                         VStack(alignment: .leading, spacing: 6) {
                             Text(group)

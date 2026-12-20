@@ -7,13 +7,15 @@ import AppKit
 @MainActor
 final class FileDragSource: NSObject, NSDraggingSource {
     private(set) var activeURLs: [URL] = []
+    private weak var browser: AppState?
 
-    func begin(_ urls: [URL], event: NSEvent) {
+    func begin(_ urls: [URL], event: NSEvent, browser: AppState) {
         guard activeURLs.isEmpty, !urls.isEmpty, event.type == .leftMouseDragged,
               let view = event.window?.contentView else { return }
         let point = view.convert(event.locationInWindow, from: nil)
         let items = Self.draggingItems(for: urls, at: point)
         activeURLs = urls
+        self.browser = browser
         let session = view.beginDraggingSession(with: items, event: event, source: self)
         session.draggingFormation = .pile
     }
@@ -33,6 +35,8 @@ final class FileDragSource: NSObject, NSDraggingSource {
 
     func draggingSession(_ session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation) {
         activeURLs = []
+        browser?.finishSpringLoading(cancelled: true)
+        browser = nil
     }
 }
 
@@ -59,19 +63,62 @@ extension AppState {
             }
             guard !urls.isEmpty else { return }
             let unique = Array(Set(urls.map(\.standardizedFileURL)))
-            let results = await Task.detached(priority: .userInitiated) {
-                var changes = [FileMove]()
-                var failed = 0
-                for url in unique {
-                    do {
-                        if let result = try FileSystemService.transfer(url, into: destination, move: move) {
-                            changes.append(FileMove(from: url, to: result))
-                        }
-                    } catch { failed += 1 }
+            guard transfers.begin(unique.count) else {
+                showToast("A transfer is already running", symbol: "exclamationmark.triangle")
+                return
+            }
+            defer { transfers.finish() }
+            var changes = [FileMove]()
+            var replaced = [FileMove]()
+            var failed = 0
+            for url in unique {
+                guard await transfers.checkpoint(url.lastPathComponent) else { break }
+                if FileSystemService.isSameDropFolder(url, destination: destination) {
+                    transfers.completed += 1
+                    continue
                 }
-                return (changes.count, failed, changes)
-            }.value
-            if move { recordMoves(results.2) } else { recordMoves(created: results.2.map(\.to)) }
+                let sourcePath = url.resolvingSymlinksInPath().standardizedFileURL.path
+                let destinationPath = destination.resolvingSymlinksInPath().standardizedFileURL.path
+                guard destinationPath != sourcePath && !destinationPath.hasPrefix(sourcePath + "/") else {
+                    failed += 1
+                    continue
+                }
+                let decision = ConflictResolution.destination(for: url, in: destination)
+                do {
+                    switch decision {
+                    case .skip: break
+                    case .merge(let target):
+                        let merged = try ConflictResolution.merge(url, into: target, move: move)
+                        recordMoves(merged.moves, created: merged.created)
+                    case .replace(let target):
+                        guard !sourcePath.hasPrefix(target.resolvingSymlinksInPath().standardizedFileURL.path + "/") else {
+                            failed += 1
+                            continue
+                        }
+                        let backup = try FileSystemService.trash(target)
+                        do {
+                            if move { try FileManager.default.moveItem(at: url, to: target) }
+                            else { try FileManager.default.copyItem(at: url, to: target) }
+                        } catch {
+                            try? FileManager.default.moveItem(at: backup, to: target)
+                            throw error
+                        }
+                        replaced.append(FileMove(from: target, to: backup))
+                        changes.append(FileMove(from: url, to: target))
+                    case .use(let target):
+                        let result = try await Task.detached(priority: .userInitiated) {
+                            if move { try FileManager.default.moveItem(at: url, to: target) }
+                            else { try FileManager.default.copyItem(at: url, to: target) }
+                            return target
+                        }.value
+                        changes.append(FileMove(from: url, to: result))
+                    }
+                } catch { failed += 1 }
+                transfers.completed += 1
+            }
+            let results = (changes.count, failed, changes)
+            if move { recordMoves(results.2, replaced: replaced) }
+            else { recordMoves(created: results.2.map(\.to), replaced: replaced) }
             if results.1 > 0 {
                 showToast("Dropped \(results.0) items · \(results.1) failed", symbol: "exclamationmark.triangle.fill")
             } else if results.0 > 0 {
@@ -93,7 +140,7 @@ struct FileDragModifier: ViewModifier {
                 .simultaneousGesture(DragGesture(minimumDistance: 4).onChanged { _ in
                     guard let event = NSApp.currentEvent else { return }
                     let urls = state.selection.contains(item.id) ? state.selectedItems.compactMap(\.url) : [url]
-                    state.fileDragSource.begin(urls, event: event)
+                    state.fileDragSource.begin(urls, event: event, browser: state)
                 })
                 .modifier(FileDropModifier(destination: item.isFolder ? url : nil))
         } else {
@@ -108,7 +155,7 @@ struct FileDropModifier: ViewModifier {
 
     func body(content: Content) -> some View {
         if state.mode == .live, let destination {
-            content.onDrop(of: [.fileURL], delegate: FileDropDelegate(state: state, destination: destination))
+            content.onDrop(of: [.fileURL], delegate: FileDropDelegate(state: state, destination: destination, springLoad: true))
         } else {
             content
         }
@@ -120,6 +167,16 @@ struct FileDropModifier: ViewModifier {
 private struct FileDropDelegate: DropDelegate {
     let state: AppState
     let destination: URL
+    var springLoad = false
+
+    func dropEntered(info: DropInfo) {
+        if springLoad { state.scheduleSpringLoad(destination) }
+    }
+
+    func dropExited(info: DropInfo) {
+        if springLoad { state.cancelSpringLoad(destination) }
+        state.returnFromSpringLoadIfOutside()
+    }
 
     func validateDrop(info: DropInfo) -> Bool {
         let urls = state.fileDragSource.activeURLs
@@ -135,6 +192,7 @@ private struct FileDropDelegate: DropDelegate {
 
     func performDrop(info: DropInfo) -> Bool {
         guard validateDrop(info: info) else { return false }
+        state.finishSpringLoading(cancelled: false)
         let providers = state.fileDragSource.activeURLs.isEmpty ? info.itemProviders(for: [.fileURL]) : []
         return state.receiveDrop(providers, into: destination)
     }

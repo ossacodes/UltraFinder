@@ -22,6 +22,8 @@ struct SidebarView: View {
     let width: CGFloat
     let height: CGFloat
     @Namespace private var selectionNS
+    @AppStorage("uf.hiddenSidebarLocations") private var hiddenLocations = ""
+    @AppStorage("uf.sidebarOrder") private var sidebarOrder = ""
     @State private var tagsExpanded = false
     @State private var volumes: [VolumeInfo] = []
     @State private var hovered: SidebarLocation?
@@ -85,6 +87,23 @@ struct SidebarView: View {
                 .allowsHitTesting(false)
         }
         .clipped()
+        .contextMenu {
+            Menu("Sidebar Items") {
+                ForEach(SidebarLocation.allCases) { location in
+                    Button {
+                        var hidden = Set(hiddenLocations.split(separator: ",").map(String.init))
+                        if !hidden.insert(location.rawValue).inserted { hidden.remove(location.rawValue) }
+                        hiddenLocations = hidden.sorted().joined(separator: ",")
+                    } label: {
+                        if hiddenLocations.split(separator: ",").contains(Substring(location.rawValue)) {
+                            Text(location.title(mode: state.mode, homeName: state.homeDisplayName))
+                        } else {
+                            Label(location.title(mode: state.mode, homeName: state.homeDisplayName), systemImage: "checkmark")
+                        }
+                    }
+                }
+            }
+        }
         .onAppear { refreshDrives() }
         .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didMountNotification)) { _ in refreshDrives() }
         .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didUnmountNotification)) { _ in refreshDrives() }
@@ -104,13 +123,32 @@ struct SidebarView: View {
 
     private func rows(for locations: [SidebarLocation]) -> some View {
         VStack(spacing: Theme.sidebarRowSpacing) {
-            ForEach(locations, id: \.self) { location in
+            ForEach(SidebarOrdering.ordered(locations, stored: sidebarOrder).filter { !hiddenLocations.split(separator: ",").contains(Substring($0.rawValue)) }, id: \.self) { location in
                 sidebarRow(location)
+                    .onDrag { NSItemProvider(object: ("ultrafinder-sidebar:" + location.rawValue) as NSString) }
+                    .onDrop(of: [.text], delegate: SidebarReorder(target: location) { source, target in
+                        guard locations.contains(source) else { return }
+                        let order = SidebarOrdering.ordered(locations, stored: sidebarOrder)
+                        saveSidebarOrder(SidebarOrdering.moving(source, before: target, in: order))
+                    })
             }
         }
         .padding(.top, Theme.sidebarSectionGapBefore)
         .padding(.horizontal, Theme.sidebarPillX)
         .frame(width: width, alignment: .leading)
+    }
+
+    private func saveSidebarOrder(_ rows: [SidebarLocation]) {
+        let others = sidebarOrder.split(separator: ",").map(String.init).filter { name in !rows.contains { $0.rawValue == name } }
+        sidebarOrder = (rows.map(\.rawValue) + others).joined(separator: ",")
+    }
+
+    private func moveSidebar(_ location: SidebarLocation, delta: Int) {
+        let group = SidebarLocation.favourites.contains(location) ? SidebarLocation.favourites : SidebarLocation.locations
+        var order = SidebarOrdering.ordered(group, stored: sidebarOrder)
+        guard let index = order.firstIndex(of: location), order.indices.contains(index + delta) else { return }
+        order.swapAt(index, index + delta)
+        saveSidebarOrder(order)
     }
 
     private func sidebarRow(_ location: SidebarLocation) -> some View {
@@ -152,6 +190,12 @@ struct SidebarView: View {
             }
         }
         .contextMenu {
+            let group = SidebarLocation.favourites.contains(location) ? SidebarLocation.favourites : SidebarLocation.locations
+            let order = SidebarOrdering.ordered(group, stored: sidebarOrder)
+            if let index = order.firstIndex(of: location) {
+                Button("Move Up") { moveSidebar(location, delta: -1) }.disabled(index == 0)
+                Button("Move Down") { moveSidebar(location, delta: 1) }.disabled(index + 1 == order.count)
+            }
             if state.mode == .live, let url = location.liveURL(home: FileManager.default.homeDirectoryForCurrentUser), location != .icloud {
                 Button("Open in New Tab") { state.newTab(); state.openLiveFolder(url) }
                 Button("Open in New Window") { AppDelegate.shared.newWindow(at:url) }
@@ -238,6 +282,10 @@ struct SidebarView: View {
                 }
                 .contextMenu {
                     Button("Open in New Tab") { state.newTab(); state.openSearch(search) }
+                    Button("Export as Finder Smart Folder…") {
+                        do { try NativeSmartFolder.export(search) }
+                        catch { state.showToast(error.localizedDescription, symbol: "exclamationmark.triangle") }
+                    }
                     Button("Remove Smart Folder") { state.savedSearches.removeAll { $0.id == search.id } }
                 }
             }
@@ -255,7 +303,39 @@ struct SidebarView: View {
                 link(tag, "circle.fill", selected: state.isSearchActive && state.rules.tag == tag, tint: TagPalette.color(for: tag)) {
                     state.openSearch(FolderSearch(name: tag, rules: SearchRules(tag: tag)))
                 }
+                .onDrop(of: [.fileURL], isTargeted: nil) { providers in
+                    Task { @MainActor in
+                        var urls = state.fileDragSource.activeURLs
+                        if urls.isEmpty {
+                            for provider in providers {
+                                let data: Data? = await withCheckedContinuation { continuation in
+                                    _ = provider.loadDataRepresentation(for: .fileURL) { data, _ in continuation.resume(returning: data) }
+                                }
+                                if let data, let url = URL(dataRepresentation: data, relativeTo: nil), url.isFileURL { urls.append(url) }
+                            }
+                        }
+                        do {
+                            try FinderTags.edit(urls, adding: [tag], removing: [])
+                            state.refreshAfterDrop()
+                            if !urls.isEmpty { state.showToast("Added tag “\(tag)”") }
+                        } catch { state.showToast(error.localizedDescription, symbol: "exclamationmark.triangle") }
+                    }
+                    return true
+                }
                 .contextMenu {
+                    if state.mode == .live {
+                        Button("Rename or Change Color…") { state.itemEditor = .globalTag(tag) }
+                    }
+                    if state.mode == .demo { Menu("Tag Color") {
+                        ForEach(TagPalette.presetsForColors.indices, id: \.self) { index in
+                            Button {
+                                TagPalette.setColor(index, for: tag)
+                                state.objectWillChange.send()
+                            } label: {
+                                Label(["Red", "Orange", "Yellow", "Green", "Blue", "Purple", "Gray"][index], systemImage: "circle.fill")
+                            }
+                        }
+                    } }
                     if state.customTags.contains(tag) {
                         Button("Unpin Tag") { state.customTags.removeAll { $0 == tag } }
                     } else {

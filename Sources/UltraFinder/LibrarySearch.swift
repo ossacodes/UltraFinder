@@ -10,7 +10,48 @@ struct SearchRules: Codable, Equatable {
     var days = 0
     var minimumMB = 0
     var contents = false
-    var hasFilter: Bool { !tag.isEmpty || days > 0 || minimumMB > 0 }
+    enum Match: String, Codable, CaseIterable { case all = "All", any = "Any", none = "None" }
+    enum Field: String, Codable, CaseIterable { case name = "Name", tag = "Tag", author = "Author", width = "Width", height = "Height", duration = "Duration" }
+    struct Criterion: Codable, Equatable {
+        var field = Field.name
+        var value = ""
+    }
+    var match = Match.all
+    var criteria = [Criterion]()
+    enum CodingKeys: String, CodingKey { case tag, dateField, days, minimumMB, contents, match, criteria }
+    init() {}
+    init(tag: String = "", dateField: DateField = .modified, days: Int = 0, minimumMB: Int = 0, contents: Bool = false) {
+        self.tag = tag; self.dateField = dateField; self.days = days; self.minimumMB = minimumMB; self.contents = contents
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        tag = try c.decodeIfPresent(String.self, forKey: .tag) ?? ""
+        dateField = try c.decodeIfPresent(DateField.self, forKey: .dateField) ?? .modified
+        days = try c.decodeIfPresent(Int.self, forKey: .days) ?? 0
+        minimumMB = try c.decodeIfPresent(Int.self, forKey: .minimumMB) ?? 0
+        contents = try c.decodeIfPresent(Bool.self, forKey: .contents) ?? false
+        match = try c.decodeIfPresent(Match.self, forKey: .match) ?? .all
+        criteria = try c.decodeIfPresent([Criterion].self, forKey: .criteria) ?? []
+    }
+    var hasFilter: Bool { !tag.isEmpty || days > 0 || minimumMB > 0 || criteria.contains { !$0.value.isEmpty } }
+    func criterionPredicate(_ rule: Criterion) -> NSPredicate? {
+        guard !rule.value.isEmpty else { return nil }
+        let key: String
+        switch rule.field {
+        case .name: key = "kMDItemFSName"
+        case .tag: key = "kMDItemUserTags"
+        case .author: key = "kMDItemAuthors"
+        case .width: key = "kMDItemPixelWidth"
+        case .height: key = "kMDItemPixelHeight"
+        case .duration: key = "kMDItemDurationSeconds"
+        }
+        switch rule.field {
+        case .width, .height, .duration:
+            guard let number = Double(rule.value), number >= 0 else { return nil }
+            return NSPredicate(format: "%K >= %@", key, NSNumber(value: number))
+        default: return NSPredicate(format: "%K CONTAINS[cd] %@", key, rule.value)
+        }
+    }
     func matches(_ item: FileItem, now: Date = Date()) -> Bool {
         guard tag.isEmpty || item.tags.contains(where: { $0.caseInsensitiveCompare(tag) == .orderedSame }),
               item.size >= Int64(minimumMB) * 1_000_000 else { return false }
@@ -29,9 +70,18 @@ struct FolderSearch: Identifiable, Codable, Equatable {
     var kind: FileKind?
     var rules = SearchRules()
     var recent = false
+    var native: NativeSmartFolder?
 
     var predicate: NSPredicate {
         var terms = [NSPredicate]()
+        let extra = rules.criteria.compactMap(rules.criterionPredicate)
+        if !extra.isEmpty {
+            let combined: NSPredicate
+            if extra.count == 1 { combined = extra[0] }
+            else if rules.match == .all { combined = NSCompoundPredicate(andPredicateWithSubpredicates: extra) }
+            else { combined = NSCompoundPredicate(orPredicateWithSubpredicates: extra) }
+            terms.append(rules.match == .none ? NSCompoundPredicate(notPredicateWithSubpredicate: combined) : combined)
+        }
         if !text.isEmpty {
             let name = NSPredicate(format: "%K CONTAINS[cd] %@", "kMDItemFSName", text)
             terms.append(rules.contents ? NSCompoundPredicate(orPredicateWithSubpredicates: [
@@ -139,7 +189,7 @@ final class IndexedFiles: NSObject {
 extension AppState {
     var activeSearch: FolderSearch {
         FolderSearch(name: searchLabel, directory: searchScope == .mac ? nil : liveURL,
-                     text: effectiveQueryForSearch, scope: searchScope, kind: searchKind, rules: rules, recent: recents)
+                     text: effectiveQueryForSearch, scope: searchScope, kind: searchKind, rules: rules, recent: recents, native: nativeSearch)
     }
 
     func openSearch(_ search: FolderSearch, navigate: Bool = true) {
@@ -155,6 +205,7 @@ extension AppState {
         rules = search.rules
         searchLabel = search.name
         recents = search.recent
+        nativeSearch = search.native
         updateSearch()
     }
 
@@ -204,6 +255,25 @@ struct FilterPanel: View {
                 }.labelsHidden()
             }
             TextField("Tag name", text: $state.rules.tag)
+            if state.searchScope == .mac {
+                DisclosureGroup("Advanced criteria") {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Picker("Match", selection: $state.rules.match) {
+                            ForEach(SearchRules.Match.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                        }.pickerStyle(.segmented)
+                        ForEach(state.rules.criteria.indices, id: \.self) { index in
+                            HStack {
+                                Picker("Field", selection: $state.rules.criteria[index].field) {
+                                    ForEach(SearchRules.Field.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                                }.labelsHidden()
+                                TextField("Value", text: $state.rules.criteria[index].value)
+                                Button { state.rules.criteria.remove(at: index) } label: { Image(systemName: "minus.circle") }
+                            }
+                        }
+                        Button { state.rules.criteria.append(.init()) } label: { Label("Add Criterion", systemImage: "plus") }
+                    }.padding(.top, 8)
+                }
+            }
             if state.mode == .live {
                 Divider()
                 HStack {

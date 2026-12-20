@@ -18,7 +18,7 @@ struct Breadcrumb: Identifiable, Hashable {
     let isRoot: Bool
 }
 
-struct BrowserTab: Identifiable {
+struct BrowserTab: Codable, Identifiable {
     let id: UUID
     var entry: HistoryEntry
     var history: [HistoryEntry]
@@ -55,6 +55,7 @@ final class AppState: ObservableObject {
     var expanded = [String:[FileItem]]()
     var listDepth = [String:Int]()
     @Published var showViewOptions = false
+    @Published var inlineRenameID: String?
     @Published var itemEditor: ItemEditor?
     @Published var viewMode: ViewMode
     @Published var sortField: SortField
@@ -62,7 +63,19 @@ final class AppState: ObservableObject {
     @Published var showHiddenFiles: Bool
     @Published var showCounts: Bool
     @Published var showInspector: Bool = false
-    @Published var showStatusBar: Bool = true
+    @Published var showStatusBar = UserDefaults.standard.object(forKey: "uf.statusBar") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(showStatusBar, forKey: "uf.statusBar") }
+    }
+    @Published var showPathBar = UserDefaults.standard.object(forKey: "uf.pathBar") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(showPathBar, forKey: "uf.pathBar") }
+    }
+    @Published var showExtensions = UserDefaults.standard.object(forKey: "uf.showExtensions") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(showExtensions, forKey: "uf.showExtensions") }
+    }
+    @Published var warnOnExtensionChange = UserDefaults.standard.object(forKey: "uf.warnExtension") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(warnOnExtensionChange, forKey: "uf.warnExtension") }
+    }
+    var bottomBarVisible: Bool { showStatusBar || showPathBar }
     /// Column count of the icon grid for the current pane width; kept in sync
     /// by the grid so keyboard navigation jumps rows correctly.
     @Published var gridColumnCount: Int = 4
@@ -77,12 +90,13 @@ final class AppState: ObservableObject {
     @Published var searchKind: FileKind? = nil
     @Published var rules = SearchRules()
     @Published var recents = false
+    @Published var nativeSearch: NativeSmartFolder?
     @Published var searchLabel = ""
     @Published var savedSearches = (try? JSONDecoder().decode([FolderSearch].self, from: UserDefaults.standard.data(forKey: "uf.smart") ?? Data())) ?? [] {
         didSet { UserDefaults.standard.set(try? JSONEncoder().encode(savedSearches), forKey: "uf.smart") }
     }
     let indexedFiles = IndexedFiles()
-    var hasQuery: Bool { !effectiveQuery.isEmpty || searchKind != nil || rules.hasFilter || recents }
+    var hasQuery: Bool { !effectiveQuery.isEmpty || searchKind != nil || rules.hasFilter || recents || nativeSearch != nil }
     private var deepSearchTask: Task<Void, Never>?
 
     // MARK: Selection & overlays
@@ -94,6 +108,7 @@ final class AppState: ObservableObject {
     var lastTypeDate = Date.distantPast
     @Published var quickLook: QuickLookPayload?
     @Published var batchRename: [URL]?
+    let transfers = TransferQueue()
     @Published var fileHistory = [UndoRecord]()
     @Published var redoHistory = [RedoRecord]()
     @Published var showSidebar = true
@@ -107,12 +122,16 @@ final class AppState: ObservableObject {
     // MARK: Private
     let homeURL: URL = FileManager.default.homeDirectoryForCurrentUser
     static let sessionSource = FileDragSource()
+    var springTask: Task<Void, Never>?
+    var springTarget: URL?
+    var springOrigin: URL?
     var fileDragSource: FileDragSource { Self.sessionSource }
     @Published var customTags = UserDefaults.standard.stringArray(forKey: "uf.tags") ?? [String]() {
         didSet { UserDefaults.standard.set(customTags, forKey: "uf.tags") }
     }
     var sidebarTags: [String] {
-        let colors = ["Red","Orange","Yellow","Green","Blue","Purple","Gray"]
+        let hidden = Set(UserDefaults.standard.stringArray(forKey: "uf.renamedTags") ?? [])
+        let colors = ["Red","Orange","Yellow","Green","Blue","Purple","Gray"].filter { !hidden.contains($0) }
         return colors + Set(customTags + items.flatMap(\.tags)).subtracting(colors).sorted()
     }
     func syncLibrary() {
@@ -167,6 +186,15 @@ final class AppState: ObservableObject {
             liveURL = URL(fileURLWithPath: path, isDirectory: true).standardizedFileURL
             currentLocation = SidebarLocation.matching(url: liveURL!, home: homeURL) ?? .home
         }
+        if mode == .live, liveURL == nil, !arguments.contains(where: { $0.hasPrefix("--open-") }),
+           let path = d.string(forKey: "uf.startupFolder"),
+           FileManager.default.fileExists(atPath: path) {
+            liveURL = URL(fileURLWithPath: path, isDirectory: true)
+            currentLocation = SidebarLocation.matching(url: liveURL!, home: homeURL) ?? .home
+        }
+        if mode == .live, liveURL == nil {
+            currentLocation = .home
+        }
         bootstrapNavigation()
         if let folder = argValue("--open-demo=") { openDemoFolder(named: folder, recordHistory: true) }
         if let name = argValue("--select=") { pendingSelectName = name; selectByName(name) }
@@ -187,6 +215,7 @@ final class AppState: ObservableObject {
             switch sheet {
             case "settings": activeSheet = .settings
             case "shortcuts": activeSheet = .shortcuts
+            case "keyboard": activeSheet = .keyboardCustomization
             case "gotofolder": activeSheet = .goToFolder
             case "newfolder": activeSheet = .newFolder
             default: break
@@ -256,7 +285,7 @@ final class AppState: ObservableObject {
         if !showHiddenFiles { list = list.filter { !$0.isHidden } }
         if isSearchActive && rules.hasFilter { list = list.filter { rules.matches($0) } }
         if isSearchActive, let searchKind { list = list.filter { $0.kind == searchKind } }
-        if !effectiveQuery.isEmpty && !isDeepSearchResult {
+        if !effectiveQuery.isEmpty && (!isDeepSearchResult || nativeSearch != nil) {
             let q = effectiveQuery
             list = list.filter { $0.name.localizedCaseInsensitiveContains(q) || $0.kind.label.localizedCaseInsensitiveContains(q) }
         }
@@ -501,7 +530,7 @@ final class AppState: ObservableObject {
             let gen = generation
             Task { [weak self] in
                 let result: Result<[FileItem], Error> = await Task.detached(priority: .userInitiated) {
-                    Result { try FileSystemService.list(directory: url, includeHidden: includeHidden) }
+                    Result { try FileSystemService.list(directory: url, includeHidden: includeHidden, countFolders: false) }
                 }.value
                 guard let self, self.loadGeneration == gen, self.mode == .live else { return }
                 self.isLoading = false
@@ -513,6 +542,7 @@ final class AppState: ObservableObject {
                     self.displayTitle = self.inTrash ? "Trash" : title
                     self.pruneSelection()
                     self.refreshDerived()
+                    self.populateFolderCounts(url: url, generation: gen)
                     if let name = self.pendingSelectName { self.pendingSelectName = nil; self.selectByName(name) }
                     if self.isDeepSearchResult { self.runDeepSearch() }
                     self.liveMonitor.start(url: url) { [weak self] in
@@ -550,12 +580,18 @@ final class AppState: ObservableObject {
                         children[item.id] = try? FileSystemService.list(directory: folder, includeHidden: includeHidden)
                     }
                 }
-                return (Result { try FileSystemService.list(directory: url, includeHidden: includeHidden) },children)
+                return (Result { try FileSystemService.list(directory: url, includeHidden: includeHidden, countFolders: false) },children)
             }.value
             guard let self, !Task.isCancelled, self.mode == .live,
                   self.liveURL == url, self.loadGeneration == generation else { return }
             self.liveRefreshTask = nil
-            if case .success(let list) = result {
+            if case .success(let rawList) = result {
+                let oldItems = Dictionary(self.items.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+                let list = rawList.map { item -> FileItem in
+                    var copy = item
+                    if let old = oldItems[item.id], old.modifiedAt == item.modifiedAt { copy.childCount = old.childCount }
+                    return copy
+                }
                 // Directory enumeration order can vary between reads.
                 let previous = Dictionary(self.items.map { item -> (String,FileItem) in
                     var previous = item
@@ -573,8 +609,34 @@ final class AppState: ObservableObject {
                 self.items = list
                 self.readOpenedDates()
                 self.refreshDerived()
+                self.populateFolderCounts(url: url, generation: generation)
                 self.selection.formIntersection(Set(self.orderedItems.map(\.id)))
             }
+        }
+    }
+
+    private func populateFolderCounts(url: URL, generation: Int) {
+        let pending = items.filter { $0.isFolder && $0.childCount == nil }.compactMap(\.url)
+            .filter { !FileSystemService.isProtectedHomeFolder($0) }
+        guard !pending.isEmpty else { return }
+        let hidden = showHiddenFiles
+        let dates = Dictionary(items.map { ($0.id, $0.modifiedAt) }, uniquingKeysWith: { first, _ in first })
+        Task { [weak self] in
+            let counts = await Task.detached(priority: .utility) {
+                Dictionary(pending.map { ($0.path, FileSystemService.countChildren(of: $0, includeHidden: hidden)) },
+                           uniquingKeysWith: { first, _ in first })
+            }.value
+            guard let self, self.liveURL == url, self.loadGeneration == generation, self.mode == .live else { return }
+            var changed = false
+            let updated = self.items.map { item in
+                guard item.childCount == nil, dates[item.id] == item.modifiedAt,
+                      let path = item.url?.path, let count = counts[path] else { return item }
+                var copy = item
+                copy.childCount = count
+                changed = true
+                return copy
+            }
+            if changed { self.items = updated; self.refreshDerived() }
         }
     }
 
@@ -594,6 +656,23 @@ final class AppState: ObservableObject {
     }
 
     // MARK: History
+
+    func saveSessionTab() { saveActiveTab() }
+
+    func restoreSessionTabs(_ restored: [BrowserTab], active: UUID) {
+        let valid = restored.filter { tab in
+            guard tab.entry.mode == .live, let url = tab.entry.liveURL else { return false }
+            return FileManager.default.fileExists(atPath: url.path)
+        }
+        guard let selected = valid.first(where: { $0.id == active }) else { return }
+        tabs = valid
+        activeTabID = selected.id
+        history = selected.history
+        historyIndex = selected.historyIndex
+        if let view = selected.view { viewMode = view }
+        apply(selected.entry)
+        if let search = selected.search { openSearch(search, navigate: false) }
+    }
 
     private func saveActiveTab() {
         guard let index = tabs.firstIndex(where: { $0.id == activeTabID }) else { return }
@@ -648,7 +727,7 @@ final class AppState: ObservableObject {
                             liveURL: mode == .live ? liveURL : nil, displayTitle: displayTitle)
     }
 
-    private func pushHistory() {
+    func pushHistory() {
         let entry = makeCurrentEntry()
         if historyIndex >= 0, historyIndex < history.count, history[historyIndex] == entry { return }
         if historyIndex < history.count - 1 {
@@ -671,6 +750,12 @@ final class AppState: ObservableObject {
 
     var canGoBack: Bool { historyIndex > 0 }
     var canGoForward: Bool { historyIndex >= 0 && historyIndex < history.count - 1 }
+
+    func goToHistoryIndex(_ index: Int) {
+        guard history.indices.contains(index), index != historyIndex else { return }
+        historyIndex = index
+        apply(history[index])
+    }
 
     func goBack() {
         guard canGoBack else { return }
@@ -768,6 +853,26 @@ final class AppState: ObservableObject {
             return
         }
         if mode == .live, let url = item.url {
+            if url.pathExtension.lowercased() == "savedsearch" {
+                do {
+                    let native = try NativeSmartFolder.read(url)
+                    var search = FolderSearch(name: item.name, scope: .mac)
+                    search.native = native
+                    openSearch(search)
+                } catch { showToast(error.localizedDescription, symbol: "exclamationmark.triangle") }
+                return
+            }
+            if Stationery.isStationery(url) {
+                Task {
+                    do {
+                        let copy = try await Task.detached { try Stationery.makeCopy(url) }.value
+                        recordMoves(created: [copy])
+                        refreshAfterDrop()
+                        NSWorkspace.shared.open(copy)
+                    } catch { showToast(error.localizedDescription, symbol: "exclamationmark.triangle") }
+                }
+                return
+            }
             NSWorkspace.shared.open(url)
         } else if item.kind == .application {
             showToast("Demo app — switch to Live Mac to launch real apps.", symbol: "info.circle.fill")
@@ -981,6 +1086,7 @@ final class AppState: ObservableObject {
 
     func clearSearchState() {
         indexedFiles.stop()
+        nativeSearch = nil
         rules = SearchRules()
         recents = false
         searchLabel = ""
@@ -993,6 +1099,15 @@ final class AppState: ObservableObject {
         refreshDerived()
     }
 
+    var recentQueries: [String] { UserDefaults.standard.stringArray(forKey: "uf.recentQueries") ?? [] }
+    func rememberSearch() {
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return }
+        var history = recentQueries.filter { $0 != query }
+        history.insert(query, at: 0)
+        UserDefaults.standard.set(Array(history.prefix(20)), forKey: "uf.recentQueries")
+        objectWillChange.send()
+    }
     func beginSearch() {
         isSearchActive = true
         searchFocusToken = UUID()
@@ -1011,6 +1126,7 @@ final class AppState: ObservableObject {
 
     func setSearchScope(_ scope: SearchScope) {
         guard scope != searchScope else { return }
+        nativeSearch = nil
         searchScope = scope
         if scope != .mac { recents = false; rules.contents = false }
         persist()
@@ -1033,6 +1149,28 @@ final class AppState: ObservableObject {
         indexedFiles.stop()
         let query = effectiveQuery
         guard hasQuery else { return }
+        if let native = nativeSearch, mode == .live {
+            let hidden = showHiddenFiles
+            isDeepSearching = true
+            deepSearchTask = Task { [weak self] in
+                while !Task.isCancelled {
+                    do {
+                        let results = try await Task.detached(priority: .utility) { try native.results(hidden: hidden) }.value
+                        guard !Task.isCancelled, let self, self.nativeSearch == native else { return }
+                        self.deepSearchResults = results
+                        self.isDeepSearching = false
+                        self.refreshDerived()
+                    } catch {
+                        guard !Task.isCancelled, let self else { return }
+                        self.isDeepSearching = false
+                        self.showToast(error.localizedDescription, symbol: "exclamationmark.triangle")
+                        return
+                    }
+                    do { try await Task.sleep(for: .seconds(8)) } catch { return }
+                }
+            }
+            return
+        }
         if mode == .live && searchScope == .mac {
             isDeepSearching = true
             deepSearchTask = Task { [weak self] in
@@ -1273,6 +1411,15 @@ final class AppState: ObservableObject {
                 })
             }
         } else if let url = item.url {
+            let newExtension = (newName as NSString).pathExtension
+            if warnOnExtensionChange, !item.isFolder, url.pathExtension.lowercased() != newExtension.lowercased() {
+                let alert = NSAlert()
+                alert.messageText = "Change the filename extension?"
+                alert.informativeText = "The file may open in a different application after this change."
+                alert.addButton(withTitle: "Keep Extension")
+                alert.addButton(withTitle: "Change")
+                guard alert.runModal() == .alertSecondButtonReturn else { return }
+            }
             do {
                 let newURL = try FileSystemService.rename(url, to: newName)
                 recordMoves([FileMove(from: url, to: newURL)])
@@ -1418,32 +1565,79 @@ final class AppState: ObservableObject {
                 showToast("Items are already in this folder.", symbol: "info.circle.fill")
                 return
             }
-            var pastedURLs: [URL] = []
-            var moves = [FileMove]()
-            var failed = 0
-            for item in clip.items {
-                guard let url = item.url else { continue }
-                do {
-                    let result: URL
-                    if !clip.isCut && FileSystemService.isSameDropFolder(url, destination: dest) {
-                        result = try FileSystemService.duplicate(url)
-                    } else {
-                        guard let transferred = try FileSystemService.transfer(url, into: dest, move: clip.isCut) else { continue }
-                        result = transferred
-                    }
-                    pastedURLs.append(result)
-                    if clip.isCut { moves.append(FileMove(from: url, to: result)) }
-                } catch { failed += 1 }
+            let urls = clip.items.compactMap(\.url)
+            guard transfers.begin(urls.count) else {
+                showToast("A transfer is already running", symbol: "exclamationmark.triangle")
+                return
             }
-            if clip.isCut { clipboard = nil; FileClipboard.finishMove() }
-            recordMoves(moves, created: clip.isCut ? [] : pastedURLs)
-            pendingSelectName = pastedURLs.last?.lastPathComponent
-            loadCurrent()
-            if pastedURLs.isEmpty {
-                showToast("Nothing was pasted.", symbol: "exclamationmark.triangle.fill")
-            } else {
-                let failedText = failed > 0 ? " · \(failed) failed" : ""
-                showToast(pastedURLs.count == 1 ? "Pasted “\(pastedURLs[0].lastPathComponent)”\(failedText)" : "Pasted \(pastedURLs.count) items\(failedText)", symbol: "doc.on.clipboard.fill")
+            let move = clip.isCut
+            Task {
+                defer { transfers.finish() }
+                var pasted = [URL]()
+                var moves = [FileMove]()
+                var replaced = [FileMove]()
+                var failed = 0
+                for url in urls {
+                    guard await transfers.checkpoint(url.lastPathComponent) else { break }
+                    defer { transfers.completed += 1 }
+                    do {
+                        let sameFolder = FileSystemService.isSameDropFolder(url, destination: dest)
+                        if sameFolder {
+                            if move { continue }
+                            let result = try await Task.detached { try FileSystemService.duplicate(url) }.value
+                            pasted.append(result)
+                            continue
+                        }
+                        let sourcePath = url.resolvingSymlinksInPath().standardizedFileURL.path
+                        let destinationPath = dest.resolvingSymlinksInPath().standardizedFileURL.path
+                        guard destinationPath != sourcePath, !destinationPath.hasPrefix(sourcePath + "/") else {
+                            failed += 1
+                            continue
+                        }
+                        switch ConflictResolution.destination(for: url, in: dest) {
+                        case .skip: continue
+                        case .merge(let target):
+                            let changes = try ConflictResolution.merge(url, into: target, move: move)
+                            recordMoves(changes.moves, created: changes.created)
+                        case .replace(let target):
+                            let src = url.resolvingSymlinksInPath().path
+                            guard !src.hasPrefix(target.resolvingSymlinksInPath().path + "/") else { continue }
+                            let backup = try await Task.detached {
+                                let backup = try FileSystemService.trash(target)
+                                do {
+                                    if move { try FileManager.default.moveItem(at: url, to: target) }
+                                    else { try FileManager.default.copyItem(at: url, to: target) }
+                                } catch {
+                                    try? FileManager.default.moveItem(at: backup, to: target)
+                                    throw error
+                                }
+                                return backup
+                            }.value
+                            replaced.append(FileMove(from: target, to: backup))
+                            pasted.append(target)
+                            if move { moves.append(FileMove(from: url, to: target)) }
+                        case .use(let target):
+                            try await Task.detached {
+                                if move { try FileManager.default.moveItem(at: url, to: target) }
+                                else { try FileManager.default.copyItem(at: url, to: target) }
+                            }.value
+                            pasted.append(target)
+                            if move { moves.append(FileMove(from: url, to: target)) }
+                        }
+                    } catch { failed += 1 }
+                }
+                if move && moves.count == urls.count { clipboard = nil; FileClipboard.finishMove() }
+                recordMoves(moves, created: move ? [] : pasted, replaced: replaced)
+                if liveURL == dest {
+                    pendingSelectName = pasted.last?.lastPathComponent
+                    loadCurrent()
+                }
+                if !pasted.isEmpty {
+                    let suffix = failed > 0 ? " · \(failed) failed" : ""
+                    showToast("Pasted \(pasted.count) items\(suffix)", symbol: "doc.on.clipboard.fill")
+                } else if failed > 0 {
+                    showToast("\(failed) items couldn’t be pasted", symbol: "exclamationmark.triangle")
+                }
             }
         }
     }

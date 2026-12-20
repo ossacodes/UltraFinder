@@ -147,8 +147,14 @@ struct QuickActionsMenu: View {
     var body: some View {
         let urls = items.compactMap(\.url)
         Menu {
+            if items.count == 1, let item = items.first, [.video, .audio].contains(item.kind), let url = item.url {
+                Button { state.itemEditor = .trim(url) } label: { Label("Trim…", systemImage: "scissors") }
+            }
             if items.allSatisfy({ $0.kind == .image || $0.kind == .pdf }), let first = urls.first {
                 if items.count == 1 {
+                    if items[0].kind == .image {
+                        Button { state.itemEditor = .imageTools(first) } label: { Label("Resize & Remove Background…", systemImage: "crop") }
+                    }
                     Button { state.itemEditor = .markup(first) } label: { Label("Markup…", systemImage: "pencil.tip") }
                 }
                 ForEach(MediaExport.allCases, id:\.self) { action in

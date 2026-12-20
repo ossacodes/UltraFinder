@@ -49,7 +49,13 @@ struct FlowLayout: Layout {
 enum TagPalette {
     static let presets: [String] = ["Work", "Design", "Finance", "Fonts", "Tools", "Video", "Important", "Personal", "Product", "Archive"]
 
+    static let presetsForColors: [Color] = [.red, .orange, .yellow, .green, .blue, .purple, .gray]
+    static func setColor(_ index: Int, for tag: String) {
+        UserDefaults.standard.set(index, forKey: "uf.tagColor." + tag)
+    }
     static func color(for tag: String) -> Color {
+        if let index = UserDefaults.standard.object(forKey: "uf.tagColor." + tag) as? Int,
+           presetsForColors.indices.contains(index) { return presetsForColors[index] }
         let known: [String: Color] = [
             "Work": Color(r: 86, g: 140, b: 255),
             "Design": Color(r: 186, g: 118, b: 255),
@@ -230,12 +236,17 @@ struct InspectorView: View {
                 infoRow("Kind", item.kind == .folder ? "Folder" : item.kindText)
                 if item.kind == .folder {
                     infoRow("Contains", item.countText ?? "—")
+                    if let url = item.url { FolderSizeView(url: url).id(url) }
                 } else {
                     infoRow("Size", DisplayFormat.bytes(item.size))
                 }
                 infoRow("Created", DisplayFormat.fullDateFormatter.string(from: item.createdAt))
                 infoRow("Modified", DisplayFormat.fullDateFormatter.string(from: item.modifiedAt))
                 if item.isHidden { infoRow("Visibility", "Hidden") }
+            }
+
+            if let url = item.url, [.image, .video, .audio].contains(item.kind) {
+                section("Media") { MediaMetadata(url: url).id(url) }
             }
 
             section("Tags") {
@@ -276,6 +287,9 @@ struct InspectorView: View {
             }
 
             if let url = item.url {
+                section("File Settings") {
+                    Button { state.itemEditor = .properties(url) } label: { Label("Comments & Extension…", systemImage: "doc.text") }
+                }
                 section("Access") {
                     Button { state.itemEditor = .access(url) } label: { Label("Permissions…", systemImage: "lock.shield") }
                     if !item.isFolder {

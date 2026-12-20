@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import UniformTypeIdentifiers
 
 // MARK: - App entry point
 
@@ -19,12 +20,15 @@ struct UltraFinderApp: App {
 // MARK: - Chrome (sidebar + main pane), edge to edge
 
 struct ChromeView: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @AppStorage("uf.sidebarWidth") private var preferredSidebarWidth = 200.0
+    @State private var dragStart: Double?
     @EnvironmentObject private var state: AppState
     var width: CGFloat = Theme.defaultWindowSize.width
     var height: CGFloat = Theme.defaultWindowSize.height
 
     var body: some View {
-        let sidebarW = state.showSidebar ? min(Theme.sidebarWidth(for: width), max(Theme.sidebarMinWidth, width - 360)) : 0
+        let sidebarW = state.showSidebar ? min(max(160, preferredSidebarWidth), min(340, max(160, width - 360))) : 0
         let paneW = max(320, width - sidebarW)
         ZStack(alignment: .topLeading) {
             HStack(spacing: 0) {
@@ -42,6 +46,21 @@ struct ChromeView: View {
                 .frame(width: paneW, height: height)
             }
             .frame(width: width, height: height, alignment: .topLeading)
+            if state.showSidebar {
+                Rectangle().fill(.clear)
+                    .frame(width: 7, height: max(0, height - 56))
+                    .contentShape(Rectangle())
+                    .gesture(DragGesture(minimumDistance: 1, coordinateSpace: .global)
+                        .onChanged { value in
+                            if dragStart == nil { dragStart = preferredSidebarWidth }
+                            preferredSidebarWidth = min(340, max(160, (dragStart ?? preferredSidebarWidth) + value.translation.width))
+                        }.onEnded { _ in dragStart = nil })
+                    .onHover { inside in
+                        if inside { NSCursor.resizeLeftRight.push() } else { NSCursor.pop() }
+                    }
+                    .help("Drag to resize sidebar")
+                    .offset(x: sidebarW - 3, y: 56)
+            }
 
             // Window-wide overlays: Quick Look, command palette and sheets
             // float above both the sidebar and the main pane.
@@ -65,6 +84,7 @@ struct ChromeView: View {
             }
         }
         .frame(width: width, height: height, alignment: .topLeading)
+        .background { TransferPresentation(queue: state.transfers) }
         .sheet(item: $state.itemEditor) { editor in
             editor.body.environmentObject(state)
         }
@@ -74,6 +94,9 @@ struct ChromeView: View {
         .animation(.easeInOut(duration: 0.18), value: state.activeSheet?.id)
         .animation(.easeInOut(duration: 0.15), value: state.quickLook?.id)
         .animation(.easeInOut(duration: 0.15), value: state.showCommandPalette)
+        .transaction { transaction in
+            if reduceMotion { transaction.animation = nil }
+        }
     }
 }
 
@@ -102,7 +125,15 @@ private struct TabBarView: View {
                         .padding(.horizontal, 10)
                         .frame(height: 26)
                         .background(RoundedRectangle(cornerRadius: 7).fill(Color.white.opacity(tab.id == state.activeTabID ? 0.13 : 0.03)))
+                        .onDrag { NSItemProvider(object: ("ultrafinder-tab:" + tab.id.uuidString) as NSString) }
+                        .onDrop(of: [.text], delegate: TabReorderDelegate(state: state, target: tab.id))
                         .contextMenu {
+                            Button("Move Tab to New Window") {
+                                if let url = tab.entry.liveURL {
+                                    AppDelegate.shared.newWindow(at: url)
+                                    state.closeTab(tab.id)
+                                }
+                            }.disabled(state.tabs.count < 2 || tab.entry.liveURL == nil)
                             Button("Close Other Tabs") {
                                 state.selectTab(tab.id)
                                 state.tabs.removeAll { $0.id != tab.id }
@@ -259,19 +290,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.mainMenu = MainMenuBuilder.build()
 
         let args = CommandLine.arguments
+        if let argument = args.first(where: { $0.hasPrefix("--test-trim=") }) {
+            let url = URL(fileURLWithPath: String(argument.dropFirst("--test-trim=".count)))
+            Task {
+                do {
+                    let result = try await MediaTrim.export(url, start: 0.25, end: 0.75, audioOnly: !args.contains("--video"))
+                    print("Trim exported: \(result.path)")
+                    exit(0)
+                } catch { print("Trim failed: \(error)"); exit(1) }
+            }
+            return
+        }
         if args.contains("--selftest") {
             SelfTest.runAndExit()
         }
 
         KeyHandler.shared.install()
+        AppState.shared.cleanExpiredTrash()
 
         if args.contains(where: { $0.hasPrefix("--screenshot=") || $0 == "--fresh" }) {
             prepareLaunchState(args: args)
         }
-        openMainWindow(args: args)
+        let explicit = args.dropFirst().contains { $0.hasPrefix("--") }
+        if explicit || !restoreSessions() { openMainWindow(args: args) }
         NSApp.activate(ignoringOtherApps: true)
         scheduleCaptureIfRequested(args: args)
     }
+
+    func applicationWillTerminate(_ notification: Notification) { saveSessions() }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 
@@ -436,6 +482,20 @@ final class MenuTarget: NSObject {
 
     @objc func openSettings(_ sender: Any?) { state.activeSheet = .settings }
     @objc func openShortcuts(_ sender: Any?) { state.activeSheet = .shortcuts }
+    @objc func diskUtility(_ sender: Any?) { if !SystemTools.openDiskUtility() { state.showToast("Disk Utility is unavailable") } }
+    @objc func devices(_ sender: Any?) { if !SystemTools.openDevices() { state.showToast("Device management is unavailable") } }
+    @objc func mergeWindows(_ sender: Any?) {
+        guard let destination = AppDelegate.shared.mainWindow, let browser = destination.browser else { return }
+        for window in AppDelegate.shared.windows where window !== destination {
+            guard let other = window.browser else { continue }
+            for tab in other.tabs {
+                let copy = BrowserTab(id: UUID(), entry: tab.entry, history: tab.history, historyIndex: tab.historyIndex, search: tab.search, view: tab.view)
+                browser.tabs.append(copy)
+            }
+            window.close()
+        }
+        destination.makeKeyAndOrderFront(nil)
+    }
     @objc func desktopWindow(_ sender: Any?) { AppDelegate.shared.desktopWindow() }
     @objc func desktopLevel(_ sender: Any?) {
         if let window = NSApp.mainWindow as? UltraWindow { window.pinToDesktop(window.level == .normal) }
@@ -476,6 +536,7 @@ final class MenuTarget: NSObject {
     @objc func toggleInspector(_ sender: Any?) { state.toggleInspector() }
     @objc func toggleHidden(_ sender: Any?) { state.setShowHiddenFiles(!state.showHiddenFiles) }
     @objc func toggleStatusBar(_ sender: Any?) { state.showStatusBar.toggle() }
+    @objc func togglePathBar(_ sender: Any?) { state.showPathBar.toggle() }
     @objc func toggleMode(_ sender: Any?) { state.setMode(state.mode == .demo ? .live : .demo) }
     @objc func refresh(_ sender: Any?) { state.refresh() }
     @objc func openTerminal(_ sender: Any?) { state.openCurrentInTerminal() }
@@ -522,6 +583,7 @@ enum MainMenuBuilder {
             item.keyEquivalentModifierMask = key.isEmpty ? [] : mods
             item.target = action == nil ? nil : (target ?? MenuTarget.shared)
             menu.addItem(item)
+            if action != nil { KeyboardBindings.register(item, key: key, flags: mods) }
             return item
         }
 
@@ -586,6 +648,7 @@ enum MainMenuBuilder {
         add(view, "Show Inspector", #selector(MenuTarget.toggleInspector(_:)), "i")
         add(view, "Show Hidden Files", #selector(MenuTarget.toggleHidden(_:)), ".", [.command, .shift])
         add(view, "Show Status Bar", #selector(MenuTarget.toggleStatusBar(_:)), "/", [.command, .shift])
+        add(view, "Show Path Bar", #selector(MenuTarget.togglePathBar(_:)))
         view.addItem(.separator())
         let sort = NSMenuItem(title: "Sort By", action: nil, keyEquivalent: "")
         let sortMenu = NSMenu(title: "Sort By")
@@ -600,6 +663,9 @@ enum MainMenuBuilder {
 
         // Go
         let go = addMenu("Go")
+        add(go, "Disk Utility", #selector(MenuTarget.diskUtility(_:)))
+        add(go, "Connected Devices in Finder", #selector(MenuTarget.devices(_:)))
+        go.addItem(.separator())
         add(go, "Back", #selector(MenuTarget.goBack(_:)), "[")
         add(go, "Forward", #selector(MenuTarget.goForward(_:)), "]")
         add(go, "Enclosing Folder", #selector(MenuTarget.goUp(_:)), String(UnicodeScalar(NSUpArrowFunctionKey)!), [.command])
@@ -619,6 +685,7 @@ enum MainMenuBuilder {
 
         // Window
         let window = addMenu("Window")
+        add(window, "Merge All Windows", #selector(MenuTarget.mergeWindows(_:)))
         add(window, "New Desktop Window", #selector(MenuTarget.desktopWindow(_:)))
         add(window, "Pin or Unpin Window on Desktop", #selector(MenuTarget.desktopLevel(_:)))
         window.addItem(.separator())
@@ -676,6 +743,7 @@ final class KeyHandler {
 
         // Let text editors handle their own keys (sheets, palette, search field).
         if editingText { return false }
+        if state.inlineRenameID != nil { return false }
         if state.activeSheet != nil { return false }
 
         // Quick Look is modal: arrows flip through items, Space closes.
@@ -688,6 +756,8 @@ final class KeyHandler {
             }
         }
         if state.showCommandPalette { return false }
+
+        if let handled = KeyboardBindings.route(event) { return handled }
 
         // Plain keys
         if flags.isEmpty {
@@ -705,7 +775,8 @@ final class KeyHandler {
                     return true
                 }
                 if state.selectedItems.count == 1, let item = state.selectedItems.first, !state.currentLocation.isVirtual {
-                    state.activeSheet = .rename(item)
+                    if state.mode == .live { state.inlineRenameID = item.id }
+                    else { state.activeSheet = .rename(item) }
                     return true
                 }
                 return false

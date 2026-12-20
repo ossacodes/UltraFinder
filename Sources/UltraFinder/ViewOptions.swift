@@ -1,5 +1,6 @@
 import SwiftUI
 import CoreServices
+import UniformTypeIdentifiers
 
 enum GroupMode: String, Codable, CaseIterable {
     case modified = "Date Modified", created = "Date Created", opened = "Last Opened", kind = "Kind", size = "Size", none = "None"
@@ -39,9 +40,17 @@ struct ViewOptions: Codable, Equatable {
     var showDate = true
     var showSize = true
     var foldersFirst = false
+    var freeIcons: Bool?
+    var snapIcons: Bool?
+    var background: String?
+    var backgroundImage: String?
+    var columnOrder: [DetailColumn]?
+    var extraColumns: [DetailColumn]?
+    var columnWidths: [String: Double]?
     var mode: String?
     var sort: String?
     var ascending: Bool?
+    var desktopStacks: Bool?
 }
 
 extension AppState {
@@ -65,10 +74,12 @@ extension AppState {
         layoutPath = key
         let values = UserDefaults.standard.dictionary(forKey: "uf.folderViews") as? [String:Data]
         let stored = key.flatMap {values?[$0]}.flatMap {try? JSONDecoder().decode(ViewOptions.self, from: $0)}
-        layout = stored ?? ViewOptions()
-        if let mode = stored?.mode.flatMap(ViewMode.init(rawValue:)) { viewMode = mode }
-        if let sort = stored?.sort.flatMap(SortField.init(rawValue:)) { sortField = sort }
-        if let ascending = stored?.ascending { sortAscending = ascending }
+        let defaults = UserDefaults.standard.data(forKey: "uf.defaultLayout").flatMap { try? JSONDecoder().decode(ViewOptions.self, from: $0) }
+        let resolved = stored ?? defaults
+        layout = resolved ?? ViewOptions()
+        if let mode = resolved?.mode.flatMap(ViewMode.init(rawValue:)) { viewMode = mode }
+        if let sort = resolved?.sort.flatMap(SortField.init(rawValue:)) { sortField = sort }
+        if let ascending = resolved?.ascending { sortAscending = ascending }
     }
 
     func readOpenedDates() {
@@ -146,6 +157,24 @@ struct ViewOptionsPanel: View {
                 ForEach(GroupMode.allCases, id:\.self) { Text($0.rawValue).tag($0) }
             }
             Toggle("Keep folders on top", isOn: $state.layout.foldersFirst)
+            Toggle("Allow free icon positioning", isOn: Binding(get: { state.layout.freeIcons == true }, set: { state.layout.freeIcons = $0 }))
+            Toggle("Snap icons to grid", isOn: Binding(get: { state.layout.snapIcons == true }, set: { state.layout.snapIcons = $0 }))
+            if state.currentBrowsingURL?.standardizedFileURL == FileManager.default.urls(for: .desktopDirectory, in: .userDomainMask).first?.standardizedFileURL {
+                Toggle("Use Desktop Stacks", isOn: Binding(get: { state.layout.desktopStacks == true }, set: { state.layout.desktopStacks = $0 }))
+            }
+            Button("Clean Up Icons") { state.cleanUpIcons() }
+            Picker("Background", selection: Binding(get: { state.layout.background ?? "Glass" }, set: { state.layout.background = $0 })) {
+                ForEach(["Glass", "Slate", "Midnight", "Charcoal", "Forest"], id: \.self) { Text($0).tag($0) }
+            }
+            HStack {
+                Button("Choose Background Image…") {
+                    let panel = NSOpenPanel()
+                    if let type = UTType(filenameExtension: "png") { panel.allowedContentTypes = [.image, type] }
+                    if panel.runModal() == .OK { state.layout.backgroundImage = panel.url?.path }
+                }
+                Button("Remove Image") { state.layout.backgroundImage = nil }
+                    .disabled(state.layout.backgroundImage == nil)
+            }
             Divider()
             row("Icon size", $state.layout.iconSize, 48...112, 8)
             row("Grid spacing", $state.layout.spacing, 0...40, 4)
@@ -157,7 +186,24 @@ struct ViewOptionsPanel: View {
                 Toggle("Size", isOn: $state.layout.showSize)
                 Toggle("Kind", isOn: $state.layout.showKind)
             }
+            ForEach(DetailColumn.allCases.filter { ![.modified, .size, .kind].contains($0) }) { column in
+                Toggle(column.rawValue, isOn: Binding(get: { state.layout.extraColumns?.contains(column) == true }, set: { enabled in
+                    var values = Set(state.layout.extraColumns ?? [])
+                    if enabled { values.insert(column) } else { values.remove(column) }
+                    state.layout.extraColumns = Array(values)
+                }))
+            }
             HStack {
+                Button("Use as Defaults") {
+                    var defaults = state.layout
+                    defaults.mode = state.viewMode.rawValue
+                    defaults.sort = state.sortField.rawValue
+                    defaults.ascending = state.sortAscending
+                    if let data = try? JSONEncoder().encode(defaults) {
+                        UserDefaults.standard.set(data, forKey: "uf.defaultLayout")
+                        state.showToast("Saved default view options")
+                    }
+                }
                 Button("Reset") { state.rememberView(reset: true); dismiss() }
                 Spacer()
                 Button("Done") { state.rememberView(); dismiss() }.keyboardShortcut(.defaultAction)
@@ -171,6 +217,107 @@ struct ViewOptionsPanel: View {
             Text(title).frame(width: 90, alignment: .leading)
             Slider(value: value, in: limits, step: step)
             Text("\(Int(value.wrappedValue))").monospacedDigit().foregroundStyle(.secondary).frame(width: 30)
+        }
+    }
+}
+
+enum DetailColumn: String, Codable, CaseIterable, Identifiable {
+    case modified = "Date Modified", size = "Size", kind = "Kind", created = "Date Created", added = "Date Added", opened = "Last Opened", tags = "Tags"
+    var id: String { rawValue }
+    var width: Double {
+        switch self {
+        case .size: return 84
+        case .kind: return 128
+        case .tags: return 110
+        default: return 154
+        }
+    }
+    func text(_ item: FileItem) -> String {
+        switch self {
+        case .modified: return DisplayFormat.listDate(item.modifiedAt)
+        case .created: return DisplayFormat.listDate(item.createdAt)
+        case .added:
+            if let url = item.url, let date = (try? url.resourceValues(forKeys: [.addedToDirectoryDateKey]))?.addedToDirectoryDate {
+                return DisplayFormat.listDate(date)
+            }
+            return "—"
+        case .opened: return item.lastOpenedAt.map(DisplayFormat.listDate) ?? "—"
+        case .size: return item.isFolder ? "—" : DisplayFormat.bytes(item.size)
+        case .kind: return item.kindText
+        case .tags: return item.tags.joined(separator: ", ")
+        }
+    }
+}
+
+extension ViewOptions {
+    var columns: [DetailColumn] {
+        let order = columnOrder ?? DetailColumn.allCases
+        return order.filter {
+            switch $0 {
+            case .modified: return showDate
+            case .size: return showSize
+            case .kind: return showKind
+            default: return extraColumns?.contains($0) == true
+            }
+        }
+    }
+    func width(for column: DetailColumn) -> CGFloat { CGFloat(columnWidths?[column.rawValue] ?? column.width) }
+}
+
+extension DetailColumn {
+    var sortField: SortField? {
+        switch self {
+        case .modified: return .dateModified
+        case .size: return .size
+        case .kind: return .kind
+        default: return nil
+        }
+    }
+}
+
+struct ColumnResizeHandle: View {
+    let width: CGFloat
+    let update: (CGFloat) -> Void
+    @State private var start: CGFloat?
+    var body: some View {
+        Rectangle().fill(.white.opacity(0.15))
+            .frame(width: 1, height: 18)
+            .frame(width: 8, height: 30)
+            .contentShape(Rectangle())
+            .gesture(DragGesture(minimumDistance: 1)
+                .onChanged { value in
+                    if start == nil { start = width }
+                    update(min(360, max(64, (start ?? width) + value.translation.width)))
+                }.onEnded { _ in start = nil })
+            .help("Drag to resize column")
+    }
+}
+
+struct FolderBackdrop: View {
+    let options: ViewOptions
+    @State private var image: NSImage?
+    private var tint: Color {
+        switch options.background {
+        case "Slate": return Color(red: 0.19, green: 0.24, blue: 0.31)
+        case "Midnight": return Color(red: 0.08, green: 0.11, blue: 0.21)
+        case "Charcoal": return Color(white: 0.12)
+        case "Forest": return Color(red: 0.10, green: 0.22, blue: 0.18)
+        default: return .clear
+        }
+    }
+    var body: some View {
+        GeometryReader { geo in
+            ZStack {
+                tint
+                if let image {
+                    Image(nsImage: image).resizable().scaledToFill()
+                        .frame(width: geo.size.width, height: geo.size.height).clipped()
+                }
+            }
+        }
+        .task(id: options.backgroundImage) {
+            if let path = options.backgroundImage { image = NSImage(contentsOfFile: path) }
+            else { image = nil }
         }
     }
 }

@@ -65,8 +65,9 @@ struct ListModeView: View {
     private var sizeW: CGFloat { state.layout.showSize && paneWidth >= 345 ? 84 : 0 }
     private var kindW: CGFloat { state.layout.showKind && paneWidth >= 625 ? 128 : 0 }
 
+    private var columns: [DetailColumn] { state.layout.columns }
     private var nameWidth: CGFloat {
-        max(76, paneWidth - hPad * 2 - dateW - sizeW - kindW - 64)
+        max(76, paneWidth - hPad * 2 - columns.reduce(0) { $0 + state.layout.width(for: $1) } - 48)
     }
 
     var body: some View {
@@ -88,6 +89,7 @@ struct ListModeView: View {
                                 kindText: item.kindText
                             )
                             .equatable()
+                            .selectionFrame(item.id)
                                 .id(item.id)
                         }
                     }
@@ -96,10 +98,7 @@ struct ListModeView: View {
                     .padding(.bottom, 80)
                     .frame(minHeight: geometry.size.height, alignment: .topLeading)
                     .background(VisibleScroller().frame(width: 0, height: 0).allowsHitTesting(false))
-                .background {
-                        Color.clear.contentShape(Rectangle())
-                            .onTapGesture { state.clearSelection() }
-                    }
+                    .marqueeSelection(state)
                 }
                 .onChange(of: state.scrollTarget) { _, target in
                     guard let target else { return }
@@ -117,13 +116,28 @@ struct ListModeView: View {
         HStack(spacing: 0) {
             sortHeader(.name, title: "Name")
                 .frame(width: nameWidth + 36, alignment: .leading)
-            sortHeader(.dateModified, title: "Date Modified")
-                .frame(width: dateW, alignment: .leading).clipped().opacity(dateW > 0 ? 1 : 0)
-            sortHeader(.size, title: "Size")
-                .frame(width: sizeW, alignment: .trailing).clipped().opacity(sizeW > 0 ? 1 : 0)
-            sortHeader(.kind, title: "Kind")
-                .frame(width: kindW, alignment: .leading).clipped().opacity(kindW > 0 ? 1 : 0)
-                .padding(.leading, 12)
+            ForEach(columns) { column in
+                HStack(spacing: 0) {
+                    if let field = column.sortField {
+                        sortHeader(field, title: column.rawValue)
+                    } else {
+                        Text(column.rawValue).font(.system(size: 12, weight: .semibold)).foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength: 0)
+                    ColumnResizeHandle(width: state.layout.width(for: column)) { width in
+                        var widths = state.layout.columnWidths ?? [:]
+                        widths[column.rawValue] = Double(width)
+                        state.layout.columnWidths = widths
+                        state.rememberView()
+                    }
+                }
+                .padding(.leading, 8)
+                .frame(width: state.layout.width(for: column))
+                .contextMenu {
+                    Button("Move Left") { moveColumn(column, delta: -1) }
+                    Button("Move Right") { moveColumn(column, delta: 1) }
+                }
+            }
         }
         .padding(.horizontal, hPad)
         .frame(height: 34)
@@ -134,6 +148,14 @@ struct ListModeView: View {
             }
         )
         .padding(.top, 2)
+    }
+
+    private func moveColumn(_ column: DetailColumn, delta: Int) {
+        var order = state.layout.columnOrder ?? DetailColumn.allCases
+        guard let i = order.firstIndex(of: column), order.indices.contains(i + delta) else { return }
+        order.swapAt(i, i + delta)
+        state.layout.columnOrder = order
+        state.rememberView()
     }
 
     private func sortHeader(_ field: SortField, title: String) -> some View {
@@ -201,7 +223,7 @@ struct ListRowView: View, Equatable {
                 } else { Color.clear.frame(width: 16) }
                 ItemMiniIcon(item: item, size: 23)
                     .frame(width: 26, height: 26)
-                Text(item.name)
+                InlineFilename(item: item)
                     .font(Theme.font(state.layout.textSize + 0.5, selected ? .semibold : .regular))
                     .foregroundColor(selected ? .white : Theme.itemLabel)
                     .lineLimit(1)
@@ -211,24 +233,17 @@ struct ListRowView: View, Equatable {
             .padding(.leading, 4 + min(CGFloat(depth * 15), nameWidth * 0.45))
             .frame(width: nameWidth + 36, alignment: .leading)
 
-            Text(dateText)
-                .font(Theme.font(12.5, .regular))
-                .foregroundColor(selected ? Color.white.opacity(0.9) : Color.white.opacity(0.58))
-                .lineLimit(1)
-                .frame(width: dateW, alignment: .leading).clipped().opacity(dateW > 0 ? 1 : 0)
-
-            Text(sizeText)
-                .font(Theme.font(12.5, .regular))
-                .foregroundColor(selected ? Color.white.opacity(0.9) : Color.white.opacity(0.58))
-                .lineLimit(1)
-                .frame(width: sizeW, alignment: .trailing).clipped().opacity(sizeW > 0 ? 1 : 0)
-
-            Text(kindText)
-                .font(Theme.font(12.5, .regular))
-                .foregroundColor(selected ? Color.white.opacity(0.9) : Color.white.opacity(0.58))
-                .lineLimit(1)
-                .frame(width: kindW, alignment: .leading).clipped().opacity(kindW > 0 ? 1 : 0)
-                .padding(.leading, 12)
+            ForEach(state.layout.columns) { column in
+                Text(column.text(item))
+                    .font(Theme.font(12.5, .regular))
+                    .foregroundColor(selected ? Color.white.opacity(0.9) : Color.white.opacity(0.58))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .padding(.leading, 8)
+                    .padding(.trailing, 8)
+                    .frame(width: state.layout.width(for: column), alignment: column == .size ? .trailing : .leading)
+                    .clipped()
+            }
         }
         .frame(height: rowHeight)
         .background(
@@ -247,5 +262,9 @@ struct ListRowView: View, Equatable {
         })
         .onHover { inside in hovered = inside }
         .contextMenu { ItemContextMenu(item: item) }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(item.name)
+        .accessibilityValue(selected ? "Selected" : item.kindText)
+        .accessibilityAction(named: Text("Open")) { state.open(item) }
     }
 }
