@@ -14,6 +14,14 @@ struct UltraFinderApp: App {
                 .environmentObject(AppState.shared)
                 .padding(8)
         }
+        .commands {
+            // SwiftUI installs its own default main menu for the Settings
+            // scene during launch, so also offer update checking there;
+            // whichever menu ends up installed shows the command.
+            CommandGroup(after: .appInfo) {
+                Button("Check for Updates…") { MenuTarget.shared.checkForUpdates(nil) }
+            }
+        }
     }
 }
 
@@ -292,7 +300,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var windows: [UltraWindow] = []
     var isTerminating = false
     private var savedSessionOnTerminate = false
+    private var mainMenuInstalled = false
     var mainWindow: UltraWindow? { NSApp.mainWindow as? UltraWindow ?? windows.last }
+
+    /// SwiftUI installs a default main menu for the Settings scene during
+    /// launch, replacing the custom one set here. Re-install ours after that
+    /// (next runloop turn, and once more on first activation) so the full
+    /// File/Edit/View… menus are the ones users see.
+    func installMainMenuOnce() {
+        guard !mainMenuInstalled else { return }
+        mainMenuInstalled = true
+        NSApp.mainMenu = MainMenuBuilder.build()
+    }
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        // Rebuilding is cheap and shortcut registration is dictionary-based,
+        // so this is safe to repeat; it also undoes any later SwiftUI install.
+        NSApp.mainMenu = MainMenuBuilder.build()
+    }
 
     func newWindow(at folder: URL? = nil) {
         let source = UltraWindow.active
@@ -338,6 +363,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         AppDelegate.shared = self
         NSApp.setActivationPolicy(.regular)
         NSApp.mainMenu = MainMenuBuilder.build()
+        DispatchQueue.main.async { [weak self] in self?.installMainMenuOnce() }
 
         let args = CommandLine.arguments
         if let argument = args.first(where: { $0.hasPrefix("--test-trim=") }) {
@@ -363,6 +389,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             return
         }
+        UpdaterController.shared.startIfNeeded()
         AppState.shared.cleanExpiredTrash()
 
         if args.contains(where: { $0.hasPrefix("--screenshot=") || $0 == "--fresh" }) {
@@ -549,6 +576,14 @@ final class MenuTarget: NSObject {
         return false
     }
 
+    @objc func checkForUpdates(_ sender: Any?) {
+        UpdaterController.shared.startIfNeeded()
+        if UpdaterController.shared.isAvailable {
+            UpdaterController.shared.checkForUpdates()
+        } else {
+            state.showToast("Updates are available in the built app.", symbol: "arrow.down.circle")
+        }
+    }
     @objc func openSettings(_ sender: Any?) { state.activeSheet = .settings }
     @objc func openShortcuts(_ sender: Any?) { state.activeSheet = .shortcuts }
     @objc func diskUtility(_ sender: Any?) { if !SystemTools.openDiskUtility() { state.showToast("Disk Utility is unavailable") } }
@@ -665,6 +700,7 @@ enum MainMenuBuilder {
         appItem.submenu = app
         main.addItem(appItem)
         app.addItem(withTitle: "About UltraFinder", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        app.addItem(withTitle: "Check for Updates…", action: #selector(MenuTarget.checkForUpdates(_:)), keyEquivalent: "").target = target
         app.addItem(.separator())
         app.addItem(withTitle: "Settings…", action: #selector(MenuTarget.openSettings(_:)), keyEquivalent: ",").target = target
         app.addItem(.separator())

@@ -59,6 +59,44 @@ UF_VISION_SELFTEST=1 ./UltraFinder.app/Contents/MacOS/UltraFinder --selftest
 # model initialization can be slow or stall on some boots.
 ```
 
+### Updates (Sparkle + GitHub Releases)
+
+Installed copies check for updates with [Sparkle](https://sparkle-project.org)
+(**UltraFinder → Check for Updates…**, or Settings → Software Update). The
+feed baked into `Info.plist` (`SUFeedURL`) is the `appcast.xml` attached to
+the latest GitHub release, and each update enclosure is that release's
+versioned `UltraFinder-<version>.zip`, EdDSA-signed so Sparkle can verify it
+before installing. The GitHub repo must be **public** for anonymous clients to
+fetch the feed and download updates.
+
+Cut a release by pushing a version tag — `.github/workflows/release.yml`
+builds, signs, and publishes it (including delta updates from the previous
+release when available):
+
+```sh
+git tag v1.0.2 && git push origin v1.0.2
+```
+
+Or do it locally, then publish the artifacts the script prints:
+
+```sh
+./Scripts/make_release.sh v1.0.2        # build number defaults to the commit count
+```
+
+Release signing uses an EdDSA keypair generated with Sparkle's
+`generate_keys`: the public key is committed in `SparklePublicKey.txt` and
+stamped into `Info.plist` as `SUPublicEDKey` by `Scripts/build_app.sh`; the
+private key lives in the macOS login keychain and in the
+`SPARKLE_ED_PRIVATE_KEY` GitHub Actions secret. A backup export is kept at
+`~/.config/ultrafinder/sparkle-ed25519-private-key` — **back this file up
+somewhere safe**: losing it means future updates can no longer be signed for
+existing installs, and users would have to reinstall manually with a new key.
+
+Notes: the first Sparkle-enabled build must be installed manually once
+(earlier builds have no updater). Builds are ad-hoc signed rather than
+notarized, so a manually downloaded copy may need a first right-click → Open
+to satisfy Gatekeeper; Sparkle-installed updates apply in place afterwards.
+
 ### Local Finder features
 
 - File conflicts, transfer progress, spring-loaded folders, marquee selection, and tab and sidebar reordering.

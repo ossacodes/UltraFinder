@@ -1,0 +1,73 @@
+name: Release
+
+# Push a tag like v1.0.2 and this builds the app, signs the update zip and
+# appcast with the Sparkle EdDSA key (repo secret SPARKLE_ED_PRIVATE_KEY),
+# and publishes a GitHub release holding the zip, any delta updates, and
+# appcast.xml. Installed apps poll
+# https://github.com/ossacodes/UltraFinder/releases/latest/download/appcast.xml
+# (the SUFeedURL baked into Info.plist), so the new release becomes the
+# update for everyone as soon as it is published.
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # full history so the build number can be the commit count
+
+      - name: Materialize Sparkle signing key
+        env:
+          SPARKLE_ED_PRIVATE_KEY: ${{ secrets.SPARKLE_ED_PRIVATE_KEY }}
+        run: |
+          if [ -z "$SPARKLE_ED_PRIVATE_KEY" ]; then
+            echo "::error::SPARKLE_ED_PRIVATE_KEY secret is not set (see README: Updates)"
+            exit 1
+          fi
+          printf '%s' "$SPARKLE_ED_PRIVATE_KEY" > /tmp/sparkle-ed25519-private-key
+          chmod 600 /tmp/sparkle-ed25519-private-key
+
+      - name: Download previous release zip for delta updates (best effort)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          prev="$(gh release list --exclude-pre-releases --limit 2 --json tagName --jq '.[1].tagName' 2>/dev/null || true)"
+          if [ -n "$prev" ] && [ "$prev" != "$GITHUB_REF_NAME" ]; then
+            mkdir -p /tmp/previous-zips
+            gh release download "$prev" --pattern 'UltraFinder-*.zip' -D /tmp/previous-zips || true
+            ls -la /tmp/previous-zips
+          fi
+
+      - name: Build release artifacts and appcast
+        env:
+          UF_SPARKLE_KEY_FILE: /tmp/sparkle-ed25519-private-key
+          UF_PREVIOUS_ZIPS: /tmp/previous-zips
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          BUILD_NUMBER="$(git rev-list --count HEAD)"
+          Scripts/make_release.sh "$GITHUB_REF_NAME" "$BUILD_NUMBER"
+
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          ARTIFACTS=(Release/"$GITHUB_REF_NAME"/archives/*.zip Release/"$GITHUB_REF_NAME"/appcast.xml)
+          # Delta files (*.delta) are uploaded when present.
+          shopt -s nullglob
+          for delta in Release/"$GITHUB_REF_NAME"/archives/*.delta; do
+            ARTIFACTS+=("$delta")
+          done
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" "${ARTIFACTS[@]}" --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" "${ARTIFACTS[@]}" \
+              --title "UltraFinder $VERSION" --generate-notes --verify-tag
+          fi

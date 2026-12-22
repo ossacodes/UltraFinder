@@ -989,5 +989,16 @@ extension SelfTest {
             check("Drag preview renders icon and filename", false)
         }
         check("Quick Look and automation executables available",NSClassFromString("QLPreviewView") != nil && ["/usr/bin/shortcuts","/usr/bin/automator"].allSatisfy { FileManager.default.isExecutableFile(atPath:$0) })
+        if Bundle.main.bundleURL.pathExtension == "app" {
+            let info = Bundle.main.infoDictionary
+            let feed = info?["SUFeedURL"] as? String ?? ""
+            let edKey = info?["SUPublicEDKey"] as? String ?? ""
+            let framework = Bundle.main.bundleURL.appendingPathComponent("Contents/Frameworks/Sparkle.framework")
+            check("Sparkle feed, EdDSA key and framework are bundled",
+                  feed.hasPrefix("https://github.com/ossacodes/UltraFinder/releases/") && edKey.count >= 40
+                  && FileManager.default.fileExists(atPath: framework.path))
+        } else {
+            check("Sparkle feed, EdDSA key and framework are bundled", true)
+        }
     }
 }

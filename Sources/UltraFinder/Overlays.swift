@@ -125,6 +125,8 @@ struct CommandPaletteOverlay: View {
                                   shortcut: "⌘/", category: "App") { s.activeSheet = .shortcuts })
         out.append(PaletteCommand(id: "app-support", title: "Open App Support Folder", subtitle: "Application Support/UltraFinder", symbol: "folder",
                                   shortcut: "", category: "App") { s.openAppSupportFolder() })
+        out.append(PaletteCommand(id: "check-updates", title: "Check for Updates…", subtitle: "Check GitHub releases for a newer UltraFinder", symbol: "arrow.down.circle",
+                                  shortcut: "", category: "App") { MenuTarget.shared.checkForUpdates(nil) })
         return out
     }
 
@@ -715,6 +717,7 @@ struct GlassSegmentedOption: View {
 
 struct SettingsSheet: View {
     @EnvironmentObject private var state: AppState
+    @ObservedObject private var updater = UpdaterController.shared
     @AppStorage("uf.springLoading") private var springLoading = true
     @AppStorage("uf.springDelay") private var springDelay = 0.8
     @AppStorage("uf.startupFolder") private var startupFolder = ""
@@ -826,6 +829,25 @@ struct SettingsSheet: View {
                             }
                             toggleRow("Inspector panel", subtitle: "Metadata, tags and SHA-256 checksum sidebar", isOn: state.showInspector) {
                                 state.toggleInspector()
+                            }
+                        }
+                    }
+
+                    // Updates
+                    settingsBlock("Software Update") {
+                        VStack(alignment: .leading, spacing: 10) {
+                            toggleRow("Automatically check for updates", subtitle: "New versions are downloaded from GitHub releases", isOn: updater.automaticallyChecksForUpdates) {
+                                updater.automaticallyChecksForUpdates.toggle()
+                            }
+                            Divider().overlay(Color.white.opacity(0.08))
+                            HStack {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("Installed version").font(Theme.font(13, .medium)).foregroundColor(.white.opacity(0.88))
+                                    Text(updater.currentVersionString).font(Theme.font(11.5, .regular)).foregroundColor(Color.white.opacity(0.40))
+                                }
+                                Spacer()
+                                SheetButton(title: "Check for Updates…") { MenuTarget.shared.checkForUpdates(nil) }
+                                    .disabled(!updater.canCheckForUpdates && updater.isAvailable)
                             }
                         }
                     }

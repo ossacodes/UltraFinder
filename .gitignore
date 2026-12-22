@@ -8,3 +8,8 @@ screenshots/*live*
 screenshots/11_*
 compare/
 reference.jpg
+# Sparkle release staging and cached tools (Scripts/make_release.sh)
+Release/
+.sparkle-tools/
+# Never commit the Sparkle EdDSA private key export.
+*sparkle-ed25519-private-key*

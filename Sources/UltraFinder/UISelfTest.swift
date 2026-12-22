@@ -83,6 +83,30 @@ enum UISelfTest {
         }
         check("Live fixture opens in the real window", browser.items.count == 4)
 
+        func menuHasCheckForUpdates(_ menu: NSMenu?) -> Bool {
+            guard let menu else { return false }
+            for item in menu.items {
+                if item.title.contains("Check for Updates") { return true }
+                if menuHasCheckForUpdates(item.submenu) { return true }
+            }
+            return false
+        }
+        let menuFound = menuHasCheckForUpdates(NSApp.mainMenu)
+        if !menuFound {
+            let titles = (NSApp.mainMenu?.items ?? []).map { item in
+                [item.title] + (item.submenu?.items.map(\.title) ?? [])
+            }
+            print("    update-menu diagnostic: \(titles)")
+        }
+        check("App menu offers Check for Updates", menuFound)
+
+        if ProcessInfo.processInfo.environment["UF_SPARKLE_E2E_TEST"] == "1" {
+            let passed = await runSparkleE2ETest(window: window)
+            check("Sparkle installs the update served by the test feed", passed)
+            browser.stopBrowsing()
+            return finish(savedPasteboard: savedPasteboard, savedPreferences: savedPreferences, savedJournal: savedJournal)
+        }
+
         if ProcessInfo.processInfo.environment["UF_DRAG_SIDEBAR_TEST"] == "1" {
             let passed = await runSidebarDragTest(window: window, browser: browser, root: root)
             check("Dragging a file to the sidebar Downloads folder moves it", passed)
@@ -545,6 +569,68 @@ enum UISelfTest {
         await pause(200)
         postMouse(.leftMouseUp, at: targetPoint, window: window)
         return await waitUntil(5) { fm.fileExists(atPath: destURL.path) }
+    }
+
+    /// Gated Sparkle end-to-end probe: asks the real updater (feed overridden
+    /// with UF_UPDATE_FEED_URL) to check, waits for Sparkle's update window,
+    /// clicks Install, and reports whether the on-disk bundle version rose.
+    /// Sparkle replaces and relaunches the app, so the invoking harness also
+    /// polls the bundle version from outside.
+    @MainActor
+    private static func runSparkleE2ETest(window: NSWindow) async -> Bool {
+        func log(_ message: String) {
+            FileHandle.standardError.write(Data("SPARKLE-E2E \(message)\n".utf8))
+        }
+        func findInstallButton(in view: NSView?) -> NSButton? {
+            guard let view else { return nil }
+            if let button = view as? NSButton,
+               ["Install Update", "Install", "Update"].contains(button.title) {
+                return button
+            }
+            for subview in view.subviews {
+                if let found = findInstallButton(in: subview) { return found }
+            }
+            return nil
+        }
+        let bundlePlist = Bundle.main.bundleURL.appendingPathComponent("Contents/Info.plist")
+        func installedBuild() -> String {
+            let info = NSDictionary(contentsOf: bundlePlist) as? [String: Any]
+            return (info?["CFBundleVersion"] as? String) ?? "?"
+        }
+        let before = installedBuild()
+        log("before=\(before) feed=\(ProcessInfo.processInfo.environment["UF_UPDATE_FEED_URL"] ?? "nil")")
+        await MainActor.run {
+            UpdaterController.shared.startIfNeeded(force: true)
+            UpdaterController.shared.checkForUpdates()
+        }
+        // Wait for Sparkle's update window and click Install.
+        var installButton: NSButton?
+        for _ in 0..<240 {
+            for candidate in NSApp.windows where candidate !== window {
+                if let button = findInstallButton(in: candidate.contentView) {
+                    installButton = button
+                    break
+                }
+            }
+            if installButton != nil { break }
+            try? await Task.sleep(for: .milliseconds(250))
+        }
+        guard let installButton else {
+            log("no install button appeared; windows=\(NSApp.windows.map(\.title))")
+            return false
+        }
+        log("clicking install: \(installButton.title)")
+        installButton.performClick(nil)
+        for _ in 0..<240 {
+            let now = installedBuild()
+            if now != before {
+                log("installed build \(before) -> \(now)")
+                return true
+            }
+            try? await Task.sleep(for: .milliseconds(250))
+        }
+        log("timed out waiting for install (build still \(installedBuild()))")
+        return false
     }
 
     private static func postMouse(_ type: NSEvent.EventType, at point: CGPoint, window: NSWindow) {
