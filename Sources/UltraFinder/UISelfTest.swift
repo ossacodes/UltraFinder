@@ -83,6 +83,13 @@ enum UISelfTest {
         }
         check("Live fixture opens in the real window", browser.items.count == 4)
 
+        if ProcessInfo.processInfo.environment["UF_DRAG_SIDEBAR_TEST"] == "1" {
+            let passed = await runSidebarDragTest(window: window, browser: browser, root: root)
+            check("Dragging a file to the sidebar Downloads folder moves it", passed)
+            browser.stopBrowsing()
+            return finish(savedPasteboard: savedPasteboard, savedPreferences: savedPreferences, savedJournal: savedJournal)
+        }
+
         // Real mouse click on the sidebar Applications row.
         if let height = window.contentView?.bounds.height {
             click(at: CGPoint(x: 100, y: height - 217 - 37), window: window)
@@ -496,6 +503,58 @@ enum UISelfTest {
             let string = String(character)
             await key(string, keyCode: codes[character] ?? 0, window: window)
             await pause(35)
+        }
+    }
+
+    /// End-to-end drag-session probe used during sidebar drop investigations.
+    /// It starts a real NSDraggingSession from the app's drag source and feeds
+    /// synthetic drag events to a standard sidebar row.
+    private static func runSidebarDragTest(window: NSWindow, browser: AppState, root: URL) async -> Bool {
+        let fm = FileManager.default
+        guard let downloads = fm.urls(for: .downloadsDirectory, in: .userDomainMask).first,
+              let height = window.contentView?.bounds.height else { return false }
+        let name = "uf-sidebar-drag-\(UUID().uuidString.prefix(8)).txt"
+        let sourceURL = root.appendingPathComponent(name)
+        let destURL = downloads.appendingPathComponent(name)
+        defer {
+            try? fm.removeItem(at: destURL)
+            try? fm.removeItem(at: sourceURL)
+        }
+        do { try Data("drag".utf8).write(to: sourceURL) } catch { return false }
+        guard await waitUntil(7, { browser.items.contains(where: { $0.name == name }) }),
+              let item = browser.items.first(where: { $0.name == name }) else { return false }
+        window.makeKeyAndOrderFront(nil)
+        window.makeFirstResponder(nil)
+        let targetPoint = CGPoint(x: 100, y: height - 143)
+        // Move the real pointer over the target row; native drag destination
+        // hit-testing uses the cursor, not just the event location.
+        let screenPoint = window.convertPoint(toScreen: targetPoint)
+        if let mainScreen = NSScreen.screens.first {
+            CGWarpMouseCursorPosition(CGPoint(x: screenPoint.x, y: mainScreen.frame.height - screenPoint.y))
+        }
+        await pause(150)
+        postMouse(.leftMouseDown, at: targetPoint, window: window)
+        await pause(80)
+        guard let startEvent = NSEvent.mouseEvent(
+            with: .leftMouseDragged, location: targetPoint, modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+            context: nil, eventNumber: 0, clickCount: 1, pressure: 1
+        ) else { return false }
+        let source = browser.fileDragSource
+        source.begin([item], event: startEvent, browser: browser)
+        await pause(200)
+        postMouse(.leftMouseUp, at: targetPoint, window: window)
+        return await waitUntil(5) { fm.fileExists(atPath: destURL.path) }
+    }
+
+    private static func postMouse(_ type: NSEvent.EventType, at point: CGPoint, window: NSWindow) {
+        if let event = NSEvent.mouseEvent(
+            with: type, location: point, modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+            context: nil, eventNumber: 0, clickCount: 1,
+            pressure: type == .leftMouseUp ? 0 : 1
+        ) {
+            NSApp.postEvent(event, atStart: false)
         }
     }
 

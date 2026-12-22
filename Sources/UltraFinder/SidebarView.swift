@@ -126,16 +126,32 @@ struct SidebarView: View {
             ForEach(SidebarOrdering.ordered(locations, stored: sidebarOrder).filter { !hiddenLocations.split(separator: ",").contains(Substring($0.rawValue)) }, id: \.self) { location in
                 sidebarRow(location)
                     .onDrag { NSItemProvider(object: ("ultrafinder-sidebar:" + location.rawValue) as NSString) }
-                    .onDrop(of: [.text], delegate: SidebarReorder(target: location) { source, target in
-                        guard locations.contains(source) else { return }
-                        let order = SidebarOrdering.ordered(locations, stored: sidebarOrder)
-                        saveSidebarOrder(SidebarOrdering.moving(source, before: target, in: order))
-                    })
+                    .onDrop(of: [.fileURL, .text], delegate: SidebarReorder(
+                        state: state,
+                        target: location,
+                        destination: fileDropDestination(for: location),
+                        reorder: { source, target in
+                            guard locations.contains(source) else { return }
+                            let order = SidebarOrdering.ordered(locations, stored: sidebarOrder)
+                            saveSidebarOrder(SidebarOrdering.moving(source, before: target, in: order))
+                        }
+                    ))
             }
         }
         .padding(.top, Theme.sidebarSectionGapBefore)
         .padding(.horizontal, Theme.sidebarPillX)
         .frame(width: width, alignment: .leading)
+    }
+
+    /// Real folder destinations for the main sidebar rows. Virtual locations
+    /// and folders that do not exist cannot accept dropped files.
+    private func fileDropDestination(for location: SidebarLocation) -> URL? {
+        guard state.mode == .live, !location.isVirtual,
+              let url = location.liveURL(home: state.homeURL) else { return nil }
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory),
+              isDirectory.boolValue else { return nil }
+        return url
     }
 
     private func saveSidebarOrder(_ rows: [SidebarLocation]) {
