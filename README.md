@@ -96,6 +96,10 @@ Notes: the first Sparkle-enabled build must be installed manually once
 (earlier builds have no updater). Builds are ad-hoc signed rather than
 notarized, so a manually downloaded copy may need a first right-click → Open
 to satisfy Gatekeeper; Sparkle-installed updates apply in place afterwards.
+Ad-hoc signatures change on every build, so for now Sparkle accepts updates
+based on the EdDSA release signature; signing with a Developer ID
+certificate (and notarizing) would make the code-signature check strict as
+well, and is recommended before wider distribution.
 
 ### Local Finder features
 
